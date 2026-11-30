@@ -1606,20 +1606,8 @@ def build_morning():
     today = datetime.datetime.now(BJ).date().isoformat()
     mk = market_line()
     lines = ["## 今日盯防（开盘前）%s" % today, ""] + ([mk, ""] if mk else [])
-    # 2026-11-27 用户要：早上播一次"昨日观点"（策略池 7 家）
-    _sv = os.path.join(BASE, "system_view.md")
-    if os.path.exists(_sv):
-        try:
-            _t = open(_sv, encoding="utf-8").read().strip()
-            _t = _t.replace("## 📊 体系篇 · 各家观点", "## 📊 昨日观点（策略池）")
-            lines.append(_t)
-            lines.append("")
-        except Exception:
-            pass
-    ov = overnight_line()
-    if ov:
-        lines.append(ov)
-        lines.append("")
+    # 2026-11-30 用户：昨日观点不是最新的，天天发没意义 → 已删除
+    # 2026-11-30 用户：隔夜外围不是最新的 → 已删除
     hot_blocks, normal_blocks = [], []
     for item in POOL:
         code, name = item["code"], item["name"]
