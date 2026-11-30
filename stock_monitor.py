@@ -1606,7 +1606,29 @@ def build_morning():
     today = datetime.datetime.now(BJ).date().isoformat()
     mk = market_line()
     lines = ["## 今日盯防（开盘前）%s" % today, ""] + ([mk, ""] if mk else [])
-    # 2026-11-30 用户：昨日观点不是最新的，天天发没意义 → 已删除
+    # 2026-11-30 夜 用户定：早间 9:25 只推「操作 + 他们的观点」，且观点必须是【最新】的
+    # 做法：读 system_view.md，但校验日期——不是今天/昨天的，一律不展示（宁可不发，也不发旧的）
+    _sv = os.path.join(BASE, "system_view.md")
+    if os.path.exists(_sv):
+        try:
+            _t = open(_sv, encoding="utf-8").read().strip()
+            import re as _re
+            _m = _re.search(r"(\d{4}-\d{2}-\d{2})", _t)
+            _ok = False
+            if _m:
+                _d = _m.group(1)
+                _today = datetime.datetime.now(BJ).date()
+                _yest = (_today - datetime.timedelta(days=1)).isoformat()
+                _ok = _d in (_today.isoformat(), _yest)
+            if _ok:
+                _t = _t.replace("## 📊 体系篇 · 各家观点", "## 📊 昨日观点（策略池）")
+                lines.append(_t)
+                lines.append("")
+            else:
+                lines.append("> 观点数据不是最新的，本次不展示（宁可不发，不发旧的）")
+                lines.append("")
+        except Exception:
+            pass
     # 2026-11-30 用户：隔夜外围不是最新的 → 已删除
     hot_blocks, normal_blocks = [], []
     for item in POOL:
