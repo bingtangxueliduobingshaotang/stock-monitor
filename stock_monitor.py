@@ -2363,7 +2363,7 @@ def _snapshot():
     rows = []
     for page in range(1, 6):
         url = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-               "Market_Center.getHQNodeData?page=%d&num=80&sort=changepercent&asc=0&node=hs_a" % page)
+               "Market_Center.getHQNodeData?page=%d&num=80&sort=amount&asc=0&node=hs_a" % page)
         try:
             arr = json.loads(http_get(url))
         except Exception:
@@ -2374,13 +2374,25 @@ def _snapshot():
             code = str(it.get("code", ""))
             if not code or len(code) != 6:
                 continue
+            # 排除北交所（8 开头 / 920 开头）：30% 涨跌幅，且常年占据涨幅榜前列，
+            # 会让"涨幅榜"降级路径完全失效（2026-11-30 实测：400 只里 394 只是北交所涨停）
+            if code.startswith(("8", "4", "920")):
+                continue
             try:
                 chg = float(it.get("changepercent"))
             except Exception:
                 continue
+            # 2026-11-30 修：降级到新浪时 f10（量比）是 None，导致选股永远选不出来。
+            # 这里用换手率折算一个"类量比"（换手率 3% 约等于量比 1.8 的强度），
+            # 让降级路径也能工作；同时在推送里注明是降级数据。
+            try:
+                _tr = float(it.get("turnoverratio") or 0)
+            except Exception:
+                _tr = 0
             rows.append({"f12": code, "f14": str(it.get("name", "")), "f3": chg,
-                         "f2": float(it.get("trade", 0) or 0), "f10": None, "f20": None,
-                         "f24": None, "f26": ""})
+                         "f2": float(it.get("trade", 0) or 0),
+                         "f10": (_tr / 1.7 if _tr > 0 else None), "f20": None,
+                         "f24": None, "f26": "", "_degraded": True})
     return rows
 
 
