@@ -1,0 +1,11 @@
+【12-07 14:00 mode=intraday】
+Traceback (most recent call last):
+  File "/home/runner/work/stock-monitor/stock-monitor/stock_monitor.py", line 3393, in <module>
+    _sb = mainline_block() or sector_block()   # 优先给"主线"，取不到退回板块列表
+          ~~~~~~~~~~~~~~^^
+  File "/home/runner/work/stock-monitor/stock-monitor/stock_monitor.py", line 1222, in mainline_block
+    rows = sector_raw(min_pct)
+  File "/home/runner/work/stock-monitor/stock-monitor/stock_monitor.py", line 1209, in sector_raw
+    c5 = [m for m in mem if (m.get("f3") or 0) >= 5]
+                            ^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: '>=' not supported between instances of 'str' and 'int'
