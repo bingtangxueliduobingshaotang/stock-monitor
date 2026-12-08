@@ -1179,6 +1179,18 @@ def sector_group(name):
     return "其他"
 
 
+def _num(v, d=0.0):
+    """东财接口偶发把数值字段返回成字符串（停牌股的 f3='-'），
+    直接参与 >= / max() 比较会炸：
+        TypeError: '>=' not supported between instances of 'str' and 'int'
+    2026-12-07 的 14:00 / 14:50 / 16:30 三班全红就是这一行爆的。
+    所有"从接口拿数字直接比较"的地方一律先过这里。"""
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return d
+
+
 def sector_raw(min_pct=2.0, top=8):
     """取异动板块的结构化数据：[(板块名, 涨幅, 龙头名, 龙头代码, 龙头涨幅, 龙头成交额亿, 标签)]"""
     rows = []
@@ -1189,9 +1201,9 @@ def sector_raw(min_pct=2.0, top=8):
         items = (d.get("data") or {}).get("diff") or []
     except Exception:
         return rows
-    cand = [x for x in items if (x.get("f3") or 0) >= min_pct][:top]
+    cand = [x for x in items if _num(x.get("f3")) >= min_pct][:top]
     for x in cand:
-        bk, nm, pct = x.get("f12"), x.get("f14"), x.get("f3") or 0
+        bk, nm, pct = x.get("f12"), x.get("f14"), _num(x.get("f3"))
         if not bk:
             continue
         mem = []
@@ -1206,10 +1218,10 @@ def sector_raw(min_pct=2.0, top=8):
                 pass
         if not mem:
             continue
-        c5 = [m for m in mem if (m.get("f3") or 0) >= 5]
-        lead = max(c5, key=lambda m: m.get("f6") or 0) if c5 else mem[0]
+        c5 = [m for m in mem if _num(m.get("f3")) >= 5]
+        lead = max(c5, key=lambda m: _num(m.get("f6"))) if c5 else mem[0]
         rows.append((nm, pct, lead.get("f14"), str(lead.get("f12") or ""),
-                     lead.get("f3") or 0, (lead.get("f6") or 0) / 1e8, stock_themes(str(lead.get("f12") or ""))))
+                     _num(lead.get("f3")), _num(lead.get("f6")) / 1e8, stock_themes(str(lead.get("f12") or ""))))
     return rows
 
 
@@ -1267,11 +1279,11 @@ def sector_alert(min_pct=2.5, top=3):
         items = (d.get("data") or {}).get("diff") or []
         if not items:
             return out
-        ups = [x for x in items if (x.get("f3") or 0) >= min_pct][:top]
-        dns = [x for x in items if (x.get("f3") or 0) <= -min_pct]
+        ups = [x for x in items if _num(x.get("f3")) >= min_pct][:top]
+        dns = [x for x in items if _num(x.get("f3")) <= -min_pct]
         dns = dns[-top:] if len(dns) > top else dns
         for x, arrow in ([(i, "🔺") for i in ups] + [(i, "🔻") for i in dns]):
-            bk, nm, pct = x.get("f12"), x.get("f14"), x.get("f3") or 0
+            bk, nm, pct = x.get("f12"), x.get("f14"), _num(x.get("f3"))
             if not bk:
                 continue
             try:
@@ -1284,17 +1296,17 @@ def sector_alert(min_pct=2.5, top=3):
             if not mem:
                 continue
             # 龙头：涨幅≥5% 里成交额最大的
-            cand = [m for m in mem if (m.get("f3") or 0) >= 5]
-            lead = max(cand, key=lambda m: m.get("f6") or 0) if cand else mem[0]
+            cand = [m for m in mem if _num(m.get("f3")) >= 5]
+            lead = max(cand, key=lambda m: _num(m.get("f6"))) if cand else mem[0]
             followers = [m for m in mem[:3] if m.get("f12") != lead.get("f12")][:2]
             line = "%s **%s %+.2f%%** ｜龙头 **%s %s %+.2f%%**（成交 %.1f 亿）" % (
                 arrow, nm, pct, lead.get("f14"), lead.get("f12"),
-                lead.get("f3") or 0, (lead.get("f6") or 0) / 1e8)
+                _num(lead.get("f3")), _num(lead.get("f6")) / 1e8)
             _th = stock_themes(str(lead.get("f12") or ""))
             if _th:
                 line += "\n   逻辑：**%s**" % " / ".join(_th)
             if followers:
-                line += "\n   跟风：" + "｜".join("%s %+.1f%%" % (f.get("f14"), f.get("f3") or 0) for f in followers)
+                line += "\n   跟风：" + "｜".join("%s %+.1f%%" % (f.get("f14"), _num(f.get("f3"))) for f in followers)
             out.append(line)
     except Exception:
         pass
@@ -3390,7 +3402,14 @@ if __name__ == "__main__":
                 except Exception:
                     pass
             _ci = build_intraday(now)
-            _sb = mainline_block() or sector_block()   # 优先给"主线"，取不到退回板块列表
+            # 2026-12-08 修：板块块只是"锦上添花"，不能因为它挂了把整班判成失败。
+            # 12-07 那次 push 已经成功发出去了，后面 mainline_block 抛异常 → exit 1 → 三封红色告警邮件。
+            # 用户看到的是"又报错了"，但其实推送是好的。这里兜住：拿不到就退化成空。
+            try:
+                _sb = mainline_block() or sector_block()   # 优先给"主线"，取不到退回板块列表
+            except Exception as _e:
+                print("[warn] 板块块取数失败，跳过：%s" % type(_e).__name__)
+                _sb = []
             if _sb:
                 _ci += "\n" + "\n".join(_sb)
             push("【策略池对策】" + now, _ci)
