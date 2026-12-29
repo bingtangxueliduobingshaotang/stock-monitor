@@ -1424,6 +1424,17 @@ def sector_block(min_pct=2.5):
     return ["", "### 板块异动（%+.1f%% 以上）" % min_pct, ""] + ["- " + r for r in rows] + \
            ["- > 龙头＝涨幅≥5% 里成交额最大的那只（不是涨幅第一）"]
 
+def sector_simple_block(top=5, min_pct=2.0):
+    """今日领涨板块：只列板块 + 龙头（2026-12-29 用户：别写一堆逻辑/跟风）"""
+    rows = sector_raw(min_pct, top)
+    if not rows:
+        return []
+    out = ["", "### 今日领涨板块（板块 + 龙头）", ""]
+    for nm, pct, lead, lc, lp, la, tags in rows[:top]:
+        out.append("- **%s %+.2f%%** ｜ 龙头 **%s** %+.2f%%" % (nm, pct, lead, lp))
+    return out
+
+
 def beiliang_block():
     """倍量选股（2026-11-26 用户：每天扫一次，结果放进总结）
 
@@ -1531,11 +1542,10 @@ def pending_block():
         pos = "" if cur is None else "现价 **%.3f**｜" % cur
         rows.append("**%s** ｜%s第 %d 天" % (x.get("name", ""), pos, days))
         rows.append("  · 状态：%s" % x.get("text", ""))
-        rows.append("  · 看法：%s" % x.get("advice", ""))
         rows.append("")
     if not rows and not cleared:
         return ""
-    out = ["", "---", "", "## 📌 状态跟踪（不是催你操作）"]
+    out = ["", "---", "", "## 📌 状态跟踪"]
     out += rows
     out += cleared
     return "\n".join(out)
@@ -1848,7 +1858,15 @@ def moneyflow(code, days=5):
          "?lmt=0&klt=101&secid=%s&fields1=f1,f2,f3,f7"
          "&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
          % (("1." if code.startswith("sh") else "0.") + code[2:]))
-    d = json.loads(http_get(u))
+    d = None
+    for _try in range(3):
+        try:
+            d = json.loads(http_get(u))
+            break
+        except Exception:
+            if _try == 2:
+                raise
+            time.sleep(1.0)
     rows = []
     for line in ((d.get("data") or {}).get("klines") or [])[-days:]:
         p = line.split(",")
@@ -2170,28 +2188,21 @@ def build_week():
 
 
 def build_close():
+    """收盘复盘（2026-12-29 按用户意见精简）
+    保留：今日状态（每只票：板块结论/ETF现状 → 资金 → 趋势/信号 → 目标仓位）
+    去掉：市场阶段、大盘、均线串、明日盯防、荐股跟踪、仓位口径
+    """
     rt = realtime([i["code"] for i in POOL])
     today = datetime.datetime.now(BJ).date().isoformat()
-    mk = market_line()
+    lines = ["## 收盘复盘（%s）" % today, "", "### 今日状态", ""]
     try:
-        _rn, _rname, _rtip, _rpos, _rev = regime()
-        _rline = "**📍 当前市场阶段：%s·%s**（仓位上限 %d 成）｜%s" % (_rn, _rname, _rpos, _rtip)
-        _rline2 = "> %s" % _rev
+        _pv = {x[0]: x for x in pool_vs_peer()}
     except Exception:
-        _rline, _rline2 = "", ""
-    lines = (["## 收盘复盘 + 明日预案（%s）" % today, "", _rline, _rline2, ""] if _rline else
-             ["## 收盘复盘 + 明日预案（%s）" % today, ""]) + ([mk, ""] if mk else []) + ["### 今日状态", ""]
-    tomorrow = []
-    # 三季报密集期提醒（学自邹老师 10-26：反弹有先后，别踩雷）
-    try:
-        _md = datetime.datetime.now(BJ).strftime("%m%d")
-        if "1025" <= _md <= "1031":
-            tomorrow.append("**⚠️ 三季报密集披露期（10-28 前后）+ 28 号解禁 + 周四美联储**：手上票业绩没出的不要加仓；踩雷的票反弹到成本区先减")
-    except Exception:
-        pass
+        _pv = {}
     layer_rows = []
     for item in POOL:
         code = item["code"]
+        name = item["name"]
         r = rt.get(code)
         sg = None
         if r:
@@ -2201,6 +2212,46 @@ def build_close():
                 sg = None
         hot = False
         body = []
+        if r:
+            # ① 板块结论 / ETF 现状（先给结论）
+            _is_etf = ("ETF" in name) or code.startswith(("sh51", "sh52", "sh56", "sh58", "sz15", "sz16", "sz18"))
+            if _is_etf:
+                body.append("  · ETF：现价 **%.3f**（%+.2f%%）｜成交 **%.1f 亿**" % (
+                    r["price"], r["chg"], (r.get("amt") or 0) / 10000.0))
+            else:
+                _p = _pv.get(name)
+                if _p:
+                    _n, _c, _sec, _sc, _ln, _lc, _v = _p
+                    body.append("  · 板块：**%s**（个股 %+.2f%%｜%s %+.2f%%｜龙头 %s %+.2f%%）" % (
+                        _v.replace("**", ""), _c, _sec, _sc, _ln, (_lc if _lc is not None else 0)))
+            # ② 主力资金（近 5 日）
+            try:
+                _mrows = moneyflow(code, 5)
+                if _mrows:
+                    _sum = sum(x[1] for x in _mrows)
+                    _td = _mrows[-1][1]
+                    _pos = sum(1 for x in _mrows if x[1] > 0)
+                    if _sum >= 1:
+                        _tag = "🟢净流入"
+                    elif _sum <= -1:
+                        _tag = "🔴净流出"
+                    else:
+                        _tag = "➖基本平衡"
+                    _streak = 0
+                    for x in reversed(_mrows):
+                        if (x[1] < 0 and _sum < 0) or (x[1] > 0 and _sum >= 0):
+                            _streak += 1
+                        else:
+                            break
+                    _extra = ""
+                    if _sum <= -1 and _streak >= 2:
+                        _extra = "｜**连续 %d 日流出**" % _streak
+                    elif _sum >= 1 and _streak >= 2:
+                        _extra = "｜连续 %d 日流入" % _streak
+                    body.append("  · 资金：近%d日 **%+.2f 亿**｜今日 **%+.2f 亿**｜流入 %d/%d 天 %s%s" % (
+                        len(_mrows), _sum, _td, _pos, len(_mrows), _tag, _extra))
+            except Exception:
+                pass
         if sg:
             trend = "空头排列" if sg["kong"] else "非空头"
             body.append("  · 趋势：%s" % trend)
@@ -2217,14 +2268,19 @@ def build_close():
         broke_half = broke_full = level_touch = False
         if r:
             for lv in item.get("levels", []):
-                st, _ = level_status(r["price"], lv)
-                if st == "跌破":
-                    if "全清" in lv.get("desc", ""):
-                        broke_full = True
-                    else:
-                        broke_half = True
-                if st == "触及":
-                    level_touch = True
+                _px = level_price(code, lv)
+                if not _px:
+                    continue
+                lv2 = dict(lv, _px=_px)
+                st, _ = level_status(r["price"], lv2)
+                if st:
+                    if st == "跌破":
+                        if "全清" in lv.get("desc", ""):
+                            broke_full = True
+                        else:
+                            broke_half = True
+                    if st == "触及":
+                        level_touch = True
         if sg and not item.get("skip_pos"):
             ly, why = position_layers(sg, sg["hits"], broke_half, broke_full, level_touch)
             if ly is not None:
@@ -2242,83 +2298,12 @@ def build_close():
         except Exception:
             pass
         lines.append("")
-        for lv in item.get("levels", []):
-            arrow = "上破" if lv["type"] == "up" else "跌破"
-            tomorrow.append("- **%s**：%s %.3f → %s【%s】" % (item["name"], arrow, lv["price"], lv["desc"], lv.get("ref", "")))
     cap, tot = CFG.get("cap_per_stock"), CFG.get("total_capital")
     if cap and tot and layer_rows:
         yuan = sum(ly for _, ly in layer_rows) / 10.0 * cap
         lines.append("")
         lines.append("**建议总仓位：约 %.1f 成**（%s）" % (
             yuan / tot * 10, "、".join("%s %d/10" % (n, l) for n, l in layer_rows)))
-    # 策略池量能同比 + 板块对比（用户 2026-10-23 要求）
-    try:
-        _rows = pool_volume_pace()
-        if _rows:
-            lines += ["", "### 策略池量能（较昨日同期）", ""]
-            for _n, _a, _pct, _est in _rows:
-                _flag = "🔺" if (_pct or 0) >= 30 else ("🔻" if (_pct or 0) <= -30 else "➖")
-                lines.append("- **%s** 今日 **%.2f 亿** ｜ 较昨日同期 **%+.0f%%** %s ｜ 预计全天 **%.2f 亿**"
-                             % (_n, _a, (_pct or 0), _flag, _est or 0))
-            lines.append("- **池内合计 %.2f 亿**" % sum(r[1] for r in _rows))
-    except Exception:
-        pass
-    # ===== 主力资金流向（2026-11-10 用户要求加进 16:30 复盘）=====
-    try:
-        _mf = []
-        for _it in POOL:
-            try:
-                _mrows = moneyflow(_it["code"], 5)
-            except Exception:
-                _mrows = []
-            if not _mrows:
-                continue
-            _sum = sum(r[1] for r in _mrows)
-            _today = _mrows[-1][1]
-            _pos = sum(1 for r in _mrows if r[1] > 0)
-            if _sum >= 1:
-                _tag = "🟢净流入"
-            elif _sum <= -1:
-                _tag = "🔴净流出"
-            else:
-                _tag = "➖基本平衡"
-            _streak = 0
-            for r in reversed(_mrows):
-                if (r[1] < 0 and _sum < 0) or (r[1] > 0 and _sum >= 0):
-                    _streak += 1
-                else:
-                    break
-            _extra = ""
-            if _sum <= -1 and _streak >= 2:
-                _extra = "｜**连续 %d 日流出**" % _streak
-            elif _sum >= 1 and _streak >= 2:
-                _extra = "｜连续 %d 日流入" % _streak
-            _mf.append("- **%s** 近%d日 **%+.2f 亿**｜今日 **%+.2f 亿**｜流入 %d/%d 天 %s%s"
-                       % (_it["name"], len(_mrows), _sum, _today, _pos, len(_mrows), _tag, _extra))
-        if _mf:
-            lines += ["", "### 主力资金（近5日，亿元）", ""] + _mf + [
-                "- > 5日累计 >+1亿=净流入｜<-1亿=净流出｜中间=平衡；**连续 2 日同向**才叫建仓/出货"]
-    except Exception:
-        pass
-    try:
-        _pv = pool_vs_peer()
-        if _pv:
-            lines += ["", "### 策略池 vs 板块 vs 龙头（三层对比）", ""]
-            for _n, _c, _sec, _sc, _ln, _lc, _v in _pv:
-                lines.append("- **%s** %+.2f%% ｜ 板块「%s」%+.2f%%（3 只代表股均值）｜ 龙头 %s %+.2f%%\n  → %s"
-                             % (_n, _c, _sec, _sc, _ln, (_lc if _lc is not None else 0), _v))
-            lines.append("> 读法：**板块内最强**=强于板块且不弱于龙头（最值得做）；"
-                         "强于板块但龙头更强=跟风；**弱于板块**=拖后腿（该换）")
-    except Exception:
-        pass
-
-    lines.append("### 明日盯防（挂条件单/预警）")
-    lines.extend(tomorrow)
-    lines.append("")
-    lines.append(track_picks())
-    lines.append("")
-    if cap and tot:
-        lines.append("> 仓位口径：目标仓位=此刻该拿住的水平（10层=满配，满配=%.1f万/票）；动作行=今天做什么" % (cap / 10000.0))
     lines.append("> 盘中触发买/卖信号会自动推送告警")
     return "\n".join(lines)
 
@@ -3375,10 +3360,10 @@ if __name__ == "__main__":
                 save_archive("周复盘", _c)
             else:
                 _c = build_close()
-                _sb = mainline_block() or sector_block()
+                _sb = sector_simple_block()
                 if _sb:
                     _c += "\n" + "\n".join(_sb)
-                push("【收盘复盘+明日预案】" + now, _c)
+                push("【收盘复盘】" + now, _c)
                 save_archive("日复盘", _c)
         elif mode == "monitor":
             hm = datetime.datetime.now(BJ).strftime("%H:%M")
