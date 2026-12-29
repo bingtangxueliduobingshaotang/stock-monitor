@@ -1860,28 +1860,49 @@ def moneyflow(code, days=5):
     return rows
 
 
+def _watershed_anchor():
+    """动态找『关键节点』：近 60 个交易日里，取时间更近的那个高低点"""
+    try:
+        ks = kline("sh000001", 80)
+        seg = ks[-60:]
+        if len(seg) < 10:
+            return None
+        hi = max(seg, key=lambda b: b[3])
+        lo = min(seg, key=lambda b: b[4])
+        if hi[0] >= lo[0]:
+            return hi[0], "阶段高点", hi[3]
+        return lo[0], "阶段低点", lo[4]
+    except Exception:
+        return None
+
+
 def watershed_check():
-    """b43 分水岭法（强龙 2026-11-04，2026-11-09 学并落地）
-    以 2026-10-23（市场第一次放量日）为分水岭，看每只票"分水岭以来的涨跌"：
+    """b43 分水岭法（动态节点版，2026-12-29 按用户意见改）
+    节点 = 最近 60 交易日里时间更近的那个阶段高/低点（不再写死 2026-10-23）
       涨 >= +5%  → 趋势段（创新高的上涨才是利润）
       -3% ~ +5%  → 横盘（等启动）
       跌 <= -3%  → 走弱（连"减亏反弹"都算不上）
-    目的：把"今天涨了几个点"换成"它的涨幅基数在哪"，防止把减亏当盈利。
+    返回 (lines, title)
     """
+    a = _watershed_anchor()
     out = []
+    if not a:
+        return out, ""
+    anchor_date, anchor_kind, anchor_px = a
+    title = "分水岭（自 %s %s %.0f 起）：涨幅的基数在哪" % (anchor_date[5:], anchor_kind, anchor_px)
     for it in POOL:
         if it.get("skip_pos"):
             continue
         try:
-            ks = kline(it["code"], 30)
+            ks = kline(it["code"], 80)
         except Exception:
             continue
         if len(ks) < 6:
             continue
         idx = None
-        for i, b in enumerate(ks):
-            if b[0] >= "2026-10-23":
-                idx = i
+        for k, b in enumerate(ks):
+            if b[0] >= anchor_date:
+                idx = k
                 break
         if idx is None or idx >= len(ks):
             continue
@@ -1898,9 +1919,9 @@ def watershed_check():
             tag = "🟡横盘待启动"
         else:
             tag = "🔴走弱"
-        out.append("  %s **%s**：10-23 以来 **%+.1f%%**（期间最高 %+.1f%%）" % (
-            tag, it["name"], chg, up_from_base))
-    return out
+        out.append("  %s **%s**：%s 以来 **%+.1f%%**（期间最高 %+.1f%%）" % (
+            tag, it["name"], anchor_date[5:], chg, up_from_base))
+    return out, title
 
 
 def open_mode(r):
@@ -1927,8 +1948,7 @@ def open_mode(r):
 
 def build_intraday(tag):
     rt = realtime([i["code"] for i in POOL])
-    mk = market_line()
-    lines = ["## 策略池中盘对策（%s）" % tag, ""] + ([mk, ""] if mk else [])
+    lines = ["## 策略池中盘对策（%s）" % tag, ""]
     # ===== 开盘性质（9:25-10:00 才有意义，2026-11-09 加）=====
     try:
         _hm = datetime.datetime.now(BJ).strftime("%H%M")
@@ -1965,25 +1985,16 @@ def build_intraday(tag):
                 lines += ["**🎬 开盘性质（分歧=机会 / 一致=别追；板块与个股不一致时以板块为准）**"] + _rows + [""]
     except Exception:
         pass
-    # 详细版：阶段 + 对策 + 量能台阶 + 今日重点（用户 2026-10-25 要求整点写详细）
+    # 分水岭（动态节点）+ 上证 5 日线（2026-12-29 按用户意见：旧观点/大盘/缺口/板块旧话全部移除）
     try:
-        _ws = watershed_check()
+        _ws, _wst = watershed_check()
         if _ws:
-            lines += ["**🧭 分水岭（10-23 起算）：涨幅的基数在哪**"] + _ws + [
+            lines += ["**🧭 " + _wst + "**"] + _ws + [
                 "  > 涨 ≥+5% = 趋势段（利润）；-3%~+5% = 横盘；≤-3% = 走弱（连减亏反弹都算不上）【b43】",
                 ""]
     except Exception:
         pass
     try:
-        _rn, _rname, _rtip, _rpos, _rev = regime()
-        lines += ["**📍 阶段 %s·%s**｜仓位上限 %d 成｜%s" % (_rn, _rname, _rpos, _rtip), ""]
-        _adv = attack_advice()
-        if _adv:
-            lines += [_adv.split("\n")[-1], ""]
-    except Exception:
-        pass
-    try:
-        # 上证 5 日线：反弹的短期强弱线（2026-10-26 学自饕餮/邹老师盘面，现价贴 5 日线）
         _ks = kline("sh000001", 12)
         _sh = realtime(["sh000001"]).get("sh000001") or {}
         if len(_ks) >= 6 and _sh:
@@ -1993,115 +2004,16 @@ def build_intraday(tag):
             _gap = (_sh["price"] / _ma5 - 1) * 100
             lines += ["**📏 上证 5 日线 %.2f**｜现价 %.2f 在其**%s**（%+.2f%%）——跌破 5 日线 = 反弹走弱" % (
                 _ma5, _sh["price"], _pos, _gap), ""]
-            # 3600 关口（老刘 10-29：跌破 3600 才有资金愿意接；3620-3600 是下一档）
-            try:
-                if _sh:
-                    _p = _sh["price"]
-                    if _p < 3600:
-                        lines += ["> 🎯 **已跌破 3600**（现价 %.2f）——老刘：跌破 3600 才有资金愿意接，**这里开始是机会区（但要等量能放大确认）**" % _p, ""]
-                    elif _p < 3620:
-                        lines += ["> 📍 **进入 3620-3600 支撑档**（现价 %.2f）——老刘：下一档看这里，3650 破了不算大事" % _p, ""]
-            except Exception:
-                pass
-            # 3574 最后防线（小寒 10-29：不破 3574 就是筑底震荡，破了是另一个级别）
-            try:
-                if _sh and _sh["price"] < 3574:
-                    lines += ["> 🚨🚨 **跌破 3574 最后防线**（现价 %.2f）——小寒：破了就不是筑底震荡，是**另一个级别**，**先减仓**" % _sh["price"], ""]
-                elif _sh and _sh["price"] < 3600:
-                    lines += ["> 🚨 **逼近 3574 最后防线**（现价 %.2f，差 %.0f 点）——小寒：不破就还是筑底震荡，**别恐慌；破了立刻减**" % (
-                        _sh["price"], _sh["price"] - 3574), ""]
-            except Exception:
-                pass
-            # 3650 支撑 / 3700 压力（老刘+小寒+教主 三家共识，2026-10-28）
-            try:
-                if _sh:
-                    _px = _sh["price"]
-                    if _px < 3650:
-                        lines += ["> 🚨 **跌破 3650 支撑**（现价 %.2f）——三家共识的下沿破了：震荡起稳失效，**减仓**" % _px, ""]
-                    elif _px <= 3700:
-                        lines += ["> 📦 **在核心震荡区 3650-3700 内**（现价 %.2f）——上有 3700 压力、下有 3650 支撑；**箱体中间不追，等下沿低吸或上沿突破**" % _px, ""]
-                    else:
-                        lines += ["> ⬆️ **已突破 3700 压力**（现价 %.2f）——看向 3741（第一目标），站稳 3 天才算突破有效" % _px, ""]
-            except Exception:
-                pass
-            # 机器人「5日线最多看两天」规则（小寒 10-28）
-            try:
-                _rb = realtime(["sz159559"]).get("sz159559") or {}
-                _rbk = kline("sz159559", 8)
-                if _rb and _rbk:
-                    _rbma5 = sum(b[2] for b in _rbk[-5:]) / 5.0
-                    _closes = [b[2] for b in _rbk[-2:]]
-                    if _rb["price"] >= _rbma5:
-                        lines += ["> ✅ **机器人站上 5 日线**（%.3f ≥ %.3f）——小寒规则：站稳就格局" % (_rb["price"], _rbma5), ""]
-                    else:
-                        _yest_below = _closes[0] < _rbma5 if len(_closes) > 1 else False
-                        if _yest_below:
-                            lines += ["> 🚨 **机器人连续 2 天在 5 日线下方**（%.3f < %.3f）——小寒规则：**最多看两天，今天该走**" % (_rb["price"], _rbma5), ""]
-                        else:
-                            lines += ["> ⚠️ **机器人跌破 5 日线**（%.3f < %.3f）——小寒规则：**给一天观察，明天还站不回就走**" % (_rb["price"], _rbma5), ""]
-            except Exception:
-                pass
-            # 3741 关口：我们的「上方第一目标」（不是清仓线，2026-10-28 修正理解）
-            # 饕餮说的"跌破3741三天不上就清仓"指的是 10-13 那波跌破支撑；对我们 3741 是上方缺口目标
-            try:
-                _k3 = kline("sh000001", 12)
-                _up_days = 0
-                for _b in reversed(_k3):
-                    if _b[2] >= 3741:
-                        _up_days += 1
-                    else:
-                        break
-                if _up_days >= 3:
-                    lines += ["> ✅ **已站上 3741 第 %d 天**（≥3 天）→ 反弹升级为二级修复，可加仓" % _up_days, ""]
-                elif _up_days > 0:
-                    lines += ["> ⏳ **3741 上方第 %d 天**（需站稳 3 天才算突破）" % _up_days, ""]
-                else:
-                    lines += ["> ⚠️ **3741 未站上**（上方缺口/第一目标）——**站不上 3741 就还是弱势震荡**，别把反抽当反转", ""]
-            except Exception:
-                pass
-            # 科创50 新低提示（强龙 10-27：AI 硬件杀跌，科创50 是重灾区）            # 科创50 新低提示（强龙 10-27：AI 硬件杀跌，科创50 是重灾区）
-            try:
-                _kc = realtime(["sh588000"]).get("sh588000") or {}
-                _kcks = kline("sh588000", 30)
-                if _kc and _kcks:
-                    _low20 = min(b[4] for b in _kcks[-20:])   # 近20日最低
-                    if _kc["price"] <= _low20 * 1.005:
-                        lines += ["> ⚠️ **科创50 逼近/创 20 日新低**（现价 %.3f，20日低 %.3f）——AI 硬件链条仍在杀跌，半导体类持仓要格外小心" % (
-                            _kc["price"], _low20), ""]
-            except Exception:
-                pass
-            # 3700 关口（教主 10-26：不上 3700 算不上反弹）
-            if _sh and _sh["price"] < 3700:
-                lines += ["> ⚠️ **3700 关口未上**（现价 %.2f，差 %.2f 点）——教主：连 3700 都上不了，算不上反弹，更别说反转" % (
-                    _sh["price"], 3700 - _sh["price"]), ""]
-            else:
-                lines += ["> ✅ **站上 3700 关口**（现价 %.2f）——反弹成立的前提，下一个看 3741" % _sh["price"], ""]
-            # 三季报密集期提醒（学自邹老师 10-26）
-            _md5 = datetime.datetime.now(BJ).strftime("%m%d")
-            if "1025" <= _md5 <= "1031":
-                lines += ["> ⚠️ **三季报密集期（10-28 前后）+ 28 号解禁 + 周四美联储**：业绩没出的别加；踩雷的反弹到成本先减", ""]
     except Exception:
         pass
     try:
         _ratio, _amt, _full, _pg = vol_pace()
         if _amt:
-            _need = vol_threshold((realtime(["sh000001"]).get("sh000001") or {}).get("price"))
-            _flag = "达标（按推算全天）" if (_full or 0) >= _need else "不足（需 %.2f 万亿）" % _need
-            _line = "**📊 量能 %.2f 万亿**（进度 %.0f%%）｜推算全天 **%.2f 万亿**｜该档门槛 %.2f → **%s**" % (
-                _amt, _pg, _full or 0, _need, _flag)
+            _line = "**📊 量能 %.2f 万亿**（进度 %.0f%%）｜推算全天 **%.2f 万亿**" % (
+                _amt, _pg, _full or 0)
             if _ratio:
                 _line += "｜同期比 **%+.0f%%**" % ((_ratio - 1) * 100)
             lines += [_line, ""]
-            # 老刘三档目标
-            if _full:
-                if _full >= 1.8:
-                    lines += ["> 按老刘三档：**≥1.8 → 志存高远，可看 3800**", ""]
-                elif _full >= 1.6:
-                    lines += ["> 按老刘三档：**1.6-1.8 → 受压缺口，3741-3800 减 1/3**", ""]
-                else:
-                    lines += ["> 按老刘三档：**1.4-1.6 → 量能不足，只当反抽，别加仓**", ""]
-                if _full < 1.4:
-                    lines += ["> ⚠️ **量能已退回 1.4 万亿以下 = 昙花一现档**（老刘）：反弹结束，**清到 2 成以下**", ""]
     except Exception:
         pass
     layer_rows = []
@@ -2137,22 +2049,33 @@ def build_intraday(tag):
                 body.append("  · 今日暂无 B/S 触发")
         broke_half = broke_full = level_touch = False
         if r:
+            _act, _near = [], []
             for lv in item.get("levels", []):
-                st, _ = level_status(r["price"], lv)
-                if st:
-                    if st == "跌破":
-                        if "全清" in lv.get("desc", ""):
-                            broke_full = True
-                        else:
-                            broke_half = True
-                    if st == "触及":
-                        level_touch = True
-                    txt = "【%s】%.3f %s（%s【%s】）" % (st, lv["price"], lv["desc"], lv.get("note", ""), lv.get("ref", ""))
-                    if st in ("跌破", "触及"):
-                        hot = True
-                        body.append("  · 🔴 <font color=\"red\">**%s**</font>" % txt)
+                _px = level_price(code, lv)
+                if not _px:
+                    continue
+                lv2 = dict(lv, _px=_px)
+                st, _ = level_status(r["price"], lv2)
+                if not st:
+                    continue
+                ( _act if st in ("跌破", "触及") else _near ).append((lv, _px, st))
+            _ups = [x for x in _act if x[0]["type"] == "up"]
+            _dns = [x for x in _act if x[0]["type"] == "down"]
+            _show = ([max(_ups, key=lambda x: x[1])] if _ups else []) + ([min(_dns, key=lambda x: x[1])] if _dns else []) + _near
+            for lv, _px, st in _show:
+                if st == "跌破":
+                    if "全清" in lv.get("desc", ""):
+                        broke_full = True
                     else:
-                        body.append("  · %s" % txt)
+                        broke_half = True
+                if st == "触及":
+                    level_touch = True
+                txt = "【%s】%.3f %s（%s【%s】）" % (st, _px, lv["desc"], lv.get("note", ""), lv.get("ref", ""))
+                if st in ("跌破", "触及"):
+                    hot = True
+                    body.append("  · 🔴 <font color=\"red\">**%s**</font>" % txt)
+                else:
+                    body.append("  · %s" % txt)
         if sg and not item.get("skip_pos"):
             ly, why = position_layers(sg, sg["hits"], broke_half, broke_full, level_touch)
             if ly is not None:
@@ -2168,10 +2091,6 @@ def build_intraday(tag):
         lines.append("")
         lines.append("**建议总仓位：约 %.1f 成**（%s）" % (
             yuan / tot * 10, "、".join("%s %d/10" % (n, l) for n, l in layer_rows)))
-    if cap and tot:
-        lines.append("> 仓位口径：目标仓位=此刻该拿住的水平（10层=满配，满配=%.1f万/票）；动作行=今天做什么" % (cap / 10000.0))
-    else:
-        lines.append("> 仓位口径：目标仓位=此刻该拿住的水平；动作行=今天做什么")
     return "\n".join(lines)
 
 
