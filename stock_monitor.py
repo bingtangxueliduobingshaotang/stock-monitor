@@ -510,6 +510,7 @@ SECTOR_BASKET = {
     "sh512880": ("券商", ["sh600030", "sz300059", "sh601688"], "sh600030"),       # 中信/东财/华泰
     "sz159559": ("机器人", ["sz300124", "sz002050", "sh601689"], "sz300124"),     # 汇川/三花/拓普
     "sz002738": ("有色锂", ["sh601899", "sz002460", "sz002466"], "sh601899"),     # 紫金/赣锋/天齐
+    "sh515880": ("通信", ["sz300308", "sz300502", "sz300394"], "sz300308"),      # 中际旭创/新易盛/天孚通信
 }
 
 
@@ -588,6 +589,61 @@ def pool_vs_peer():
             verdict = "跟随板块"
         out.append((name, c_chg, sector, s_chg,
                     (rt[leader]["name"] if leader in rt else "龙头"), l_chg, verdict))
+    return out
+
+
+def _week_ret(code, monday):
+    """周涨跌%：以周一前一个交易日收盘为基准（避免原 6 根 K 线在周二/周三算错区间）"""
+    try:
+        ks = kline(code, 20)
+        base = last = None
+        for b in ks:
+            if b[0] < monday:
+                base = b[2]
+            else:
+                last = b[2]
+        if base and last:
+            return (last / base - 1) * 100
+    except Exception:
+        pass
+    return None
+
+
+def pool_week_peer(monday):
+    """周度板块对比：给策略池本周表现每行补一句结论"""
+    need = []
+    for it in POOL:
+        need.append(it["code"])
+        pack = SECTOR_BASKET.get(it["code"])
+        if pack:
+            need += list(pack[1]) + [pack[2]]
+    rets = {}
+    for c in dict.fromkeys(need):
+        r = _week_ret(c, monday)
+        if r is not None:
+            rets[c] = r
+    out = {}
+    for it in POOL:
+        code = it["code"]
+        w = rets.get(code)
+        pack = SECTOR_BASKET.get(code)
+        if w is None or not pack:
+            continue
+        sector, basket, leader = pack
+        vals = [rets[c] for c in basket if c in rets]
+        if not vals:
+            continue
+        diff = w - sum(vals) / len(vals)
+        lw = rets.get(leader)
+        if diff >= 2.0:
+            if lw is None or w >= lw:
+                out[code] = "**独立于板块走强**（强于板块均值 %.1f 个点）" % diff
+            else:
+                out[code] = "**板块内强势**（强于板块均值 %.1f 个点，但弱于龙头）" % diff
+        elif diff <= -2.0:
+            out[code] = "**弱于板块**（%.1f 个点）" % abs(diff)
+        else:
+            out[code] = "**跟随板块**"
     return out
 
 
@@ -1077,6 +1133,53 @@ def sentiment():
              % (ut, d, int(datetime.datetime.now().timestamp() * 1000)))
         j = json.loads(http_get(u))
         out["dt"] = (j.get("data") or {}).get("tc")
+    except Exception:
+        pass
+    return out
+
+
+def breadth():
+    """市场宽度（用户 2026-12-29 要求）：涨停/跌停家数 + 涨超7%/跌超7%家数"""
+    out = {"zt": None, "dt": None, "up7": None, "dn7": None}
+    try:
+        _se = sentiment()
+        out["zt"], out["dt"] = _se.get("zt"), _se.get("dt")
+    except Exception:
+        pass
+
+    def _cnt(asc, th):
+        n = 0
+        for pn in range(1, 16):
+            url = ("http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                   "Market_Center.getHQNodeData?page=%d&num=100&sort=changepercent&asc=%d"
+                   "&node=hs_a&symbol=&_s_r_a=page" % (pn, asc))
+            try:
+                rows = json.loads(http_get(url))
+            except Exception:
+                break
+            if not rows:
+                break
+            stop = False
+            for r in rows:
+                try:
+                    v = float(r.get("changepercent") or 0)
+                except Exception:
+                    continue
+                if (asc == 0 and v >= th) or (asc == 1 and v <= -th):
+                    n += 1
+                else:
+                    stop = True
+                    break
+            if stop:
+                break
+        return n
+
+    try:
+        out["up7"] = _cnt(0, 7.0)
+    except Exception:
+        pass
+    try:
+        out["dn7"] = _cnt(1, 7.0)
     except Exception:
         pass
     return out
@@ -1652,13 +1755,13 @@ def build_morning():
         base = r["price"] if _t < 915 else r["prev"]
         watches = []
         for lv in item.get("levels", []):
-            p = lv.get("_px") or lv["price"]
+            p = lv.get("_px") or level_price(code, lv)
             try:
                 dist = abs(p / base - 1)
             except Exception:
                 continue
             fired = (lv["type"] == "down" and base < p) or (lv["type"] == "up" and base >= p)
-            if dist <= 0.035 or fired:
+            if dist <= 0.035 or (fired and dist <= 0.05):
                 tag = "🔴" if (fired or dist <= 0.015) else "▫️"
                 arrow = "跌破" if lv["type"] == "down" else "上破"
                 watches.append("%s %.3f %s【%s】%s" % (
@@ -1676,35 +1779,6 @@ def build_morning():
     else:
         lines.append("- 今日无临近价位，静观即可")
     lines.append("")
-    # 今日荐股：体系款 + 打板款（各 1 只；已剔除涨停/ST/新股）
-    lines.append("### 今日荐股")
-    try:
-        b1 = pick_stock()
-        if b1:
-            base1 = b1.get("price") or b1.get("close")
-            log_pick("体系", b1["code"], b1["name"], base1, "评分%d" % b1["score"])
-            lines.append("**【体系款】%s（%s）** 现 %.3f ｜ %s ｜ 评分 %d/100" % (
-                b1["name"], b1["code"], base1, "；".join(b1["why"][:3]), b1["score"]))
-            if b1.get("defense") and b1.get("ma10") and b1.get("target"):
-                lines.append("- 关键位：止损/防线 %.3f ｜ 支撑 %.3f（MA10） ｜ 压力 %.3f" % (
-                    b1["defense"], b1["ma10"], b1["target"]))
-        else:
-            lines.append("**【体系款】** 今日无符合标准的标的（宁缺毋滥）")
-    except Exception as e:
-        lines.append("**【体系款】** 扫描失败：%s" % str(e)[:60])
-    try:
-        b2 = pick_daban()
-        if b2:
-            log_pick("打板", b2["code"], b2["name"], b2["close"], "打板审美")
-            lines.append("**【打板款】%s（%s）** 现 %.3f ｜ 涨 %.1f%% ｜ %s" % (
-                b2["name"], b2["code"], b2["close"], b2["chg"], b2.get("vdisp") or ("量比%.2f" % b2["vr"])))
-            lines.append("- 看点：%s（未封板可低吸；次日看竞价强弱，「弱转强」才是机会）" % b2["why"])
-            if b2.get("note"):
-                lines.append("- ⚠️ %s" % b2["note"])
-        else:
-            lines.append("**【打板款】** 今日无符合标准的标的（宁缺毋滥）")
-    except Exception as e:
-        lines.append("**【打板款】** 扫描失败：%s" % str(e)[:60])
     lines.append("")
     lines.append("> 开盘后触发买卖信号会自动推送；本清单每交易日 9:25 送达")
     return "\n".join(lines)
@@ -2101,48 +2175,31 @@ def build_intraday(tag):
 
 
 def build_week():
-    """周复盘（周五 16:30）：本周表现 + 教学点 + 下周预案（用户 2026-10-21 定）"""
-    rt = realtime([i["code"] for i in POOL] + ["sh000001", "sz399006"])
-    mk = market_line()
+    """周复盘（周五 16:30）：策略池本周表现（附板块结论）+ 死扛不动 vs 按体系做
+    2026-12-29 按用户意见精简：去掉 大盘/本周大盘/信号统计/量能/教学点/固定下周预案/独立板块块"""
+    rt = realtime([i["code"] for i in POOL])
     today = datetime.datetime.now(BJ).date()
     monday = (today - datetime.timedelta(days=today.weekday())).isoformat()
-    lines = ["## 本周复盘 + 下周预案（%s ~ %s）" % (monday[5:], today.isoformat()[5:]), ""]
-    if mk:
-        lines += [mk, ""]
-    # 一、本周大盘
-    lines += ["### 一、本周大盘", ""]
-    for code, name in (("sh000001", "上证"), ("sz399006", "创业板")):
-        try:
-            ks = kline(code, 8)
-            if len(ks) >= 6:
-                c0, c1 = ks[-6][2], ks[-1][2]
-                lines.append("- **%s** 周涨跌 **%+.2f%%**（%.2f → %.2f）" % (name, (c1 / c0 - 1) * 100, c0, c1))
-        except Exception:
-            pass
-    # 二、策略池本周表现
-    lines += ["", "### 二、策略池本周表现", ""]
+    lines = ["## 本周复盘（%s ~ %s）" % (monday[5:], today.isoformat()[5:]), ""]
+
+    lines += ["### 一、策略池本周表现", ""]
+    try:
+        _wp = pool_week_peer(monday)
+    except Exception:
+        _wp = {}
     for item in POOL:
         try:
-            ks = kline(item["code"], 8)
+            w = _week_ret(item["code"], monday)
             r = rt.get(item["code"])
-            if len(ks) >= 6 and r:
-                w = (ks[-1][2] / ks[-6][2] - 1) * 100
-                lines.append("- **%s** 周 **%+.2f%%** ｜ 现 %.3f（%+.2f%%）" % (item["name"], w, r["price"], r["chg"]))
+            if w is None or not r:
+                continue
+            note = _wp.get(item["code"])
+            lines.append("- **%s** 周 **%+.2f%%** ｜ 现 %.3f（%+.2f%%）%s" % (
+                item["name"], w, r["price"], r["chg"], (" ｜ " + note) if note else ""))
         except Exception:
             pass
-    # 三、本周信号与教学点
-    lines += ["", "### 三、本周信号统计", ""]
-    try:
-        st = load_state()
-        log = st.get("push_log") or []
-        wlog = [p for p in log if p.get("ts", "")[:10] >= monday]
-        lines.append("- 本周推送 **%d** 条（累计本月 %d 条）" % (len(wlog), st.get("count", 0)))
-        fired = st.get("fired", [])
-        lines.append("- 本周触发信号类别：%s" % ("、".join(sorted({f.split("|")[0] for f in fired})) or "无"))
-    except Exception:
-        pass
-    # 四、死扛不动 vs 按体系做（用户 2026-10-21 要求：每周对比，检验体系有效性）
-    lines += ["", "### 四、死扛不动 vs 按体系做（本周模拟）", ""]
+
+    lines += ["", "### 二、死扛不动 vs 按体系做（本周模拟）", ""]
     _bh_sum, _sys_sum, _rows = 0.0, 0.0, []
     for _item in POOL:
         try:
@@ -2158,7 +2215,13 @@ def build_week():
                     _eq *= (1 + _pos * (_b[2] / _prev - 1))
                 _prev = _b[2]
                 for _lv in _item.get("levels", []):
-                    _p, _t = float(_lv["price"]), _lv["type"]
+                    _p = _lv.get("_px") or _lv.get("price")
+                    if not _p and _lv.get("ma"):
+                        _p = ma_price(_item["code"], int(_lv["ma"]))
+                    if not _p:
+                        continue
+                    _p = float(_p)
+                    _t = _lv["type"]
                     _dsc = _lv.get("desc", "")
                     if _t == "down" and _b[2] < _p and _pos > 0:
                         _np = 0.0 if "全清" in _dsc else 0.5
@@ -2183,42 +2246,7 @@ def build_week():
             _bh_sum / _n, _sys_sum / _n, "多赚" if _diff >= 0 else "少亏", abs(_diff))]
     else:
         lines.append("- 本周无完整日线数据，略")
-
-    # 策略池量能同比 + 板块对比（用户 2026-10-23 要求）
-    try:
-        _rows = pool_volume_pace()
-        if _rows:
-            lines += ["", "### 五、策略池量能（较昨日同期）", ""]
-            for _n, _a, _pct, _est in _rows:
-                _flag = "🔺" if (_pct or 0) >= 30 else ("🔻" if (_pct or 0) <= -30 else "➖")
-                lines.append("- **%s** 今日 **%.2f 亿** ｜ 较昨日同期 **%+.0f%%** %s ｜ 预计全天 **%.2f 亿**"
-                             % (_n, _a, (_pct or 0), _flag, _est or 0))
-            _tot = sum(r[1] for r in _rows)
-            lines.append("- **合计 %.2f 亿**（池内 7 只）" % _tot)
-    except Exception:
-        pass
-    try:
-        _pv = pool_vs_peer()
-        if _pv:
-            lines += ["", "### 六、策略池 vs 板块（跟随还是独立）", ""]
-            for _n, _c, _pn, _pc, _v, _sec in _pv:
-                lines.append("- **%s** %+.2f%% ｜ %s（%s）%+.2f%% → %s" % (_n, _c, _pn, _sec, _pc, _v))
-            lines.append("> 读法：跟随板块=板块行情；**独立走强=有独立逻辑（可能是主线）**；独立走弱=自身有问题")
-    except Exception:
-        pass
-
-    lines += ["", "### 五、教学点（本周最该记住的 3 条）"]
-    lines += ["1. **量能是唯一的确认**：1.4-1.5 万亿只能磨，1.7 万亿以上才有像样反弹（b26 三口径）",
-              "2. **破位后的第一反抽通常不是底**：反抽≠反弹（b21）——先看能否收回 3724/3741",
-              "3. **扣底=均线走平**：明日站上 N 天前收盘，均线才走平（4.5）——先算价再等收盘"]
-    # 四、下周预案
-    lines += ["", "### 六、下周预案", ""]
-    lines += ["- **第一防线 3674**（924 起点）：破了看 3650，再下 3600 分水岭",
-              "- **上沿 3741**：收回 3724=假跌破第一条件，站上 3741=假跌破成立可分批接",
-              "- **量能**：<1.2 万亿=只减不加；≥1.5 万亿=可做；≥1.7 万亿=放心做",
-              "- **纪律**：手上票三季报没出的别碰；破位先减不猜底（s6）"]
-    content = "\n".join(lines)
-    return content
+    return "\n".join(lines)
 
 
 def build_close():
@@ -2844,11 +2872,9 @@ def pick_line():
 
 
 def build_fast():
-    """分钟级纯价位告警（2026-11-12 加，配合 cron 每 1 分钟）
-
-    为什么单独做：build_monitor 要拉多只 K 线算指标，单次要 13-14 秒，
-    1 分钟一次会重叠。fast 只比对 config 里预设的价位 + 现价，2 秒内跑完。
-    指标型信号（银行/券商 5 日线、量能台阶）仍由 15 分钟的 monitor 负责。
+    """分钟级纯价位告警（配合 cron 每 1 分钟）
+    2026-12-29 用户意见：与普通告警合并（共用 fired 键 + 同标题「触发告警」）；
+    同一标的同一次触发多个上破/跌破 → 只执行最新（最高/最低）那个。
     """
     state = load_state()
     rt = realtime([i["code"] for i in POOL])
@@ -2856,9 +2882,9 @@ def build_fast():
     mk = realtime(["sh000001"]).get("sh000001")
     if mk:
         for lv in CFG.get("market", {}).get("levels", []):
-            key = "fast|mk|%s|%s" % (lv["type"], lv["price"])
+            key = "market|level|%s|%s" % (lv["type"], lv["price"])
             _, fired = level_status(mk["price"], lv)
-            _mp = mk.get("prev")            # 同一天的穿越判定：前收已在同侧就不报
+            _mp = mk.get("prev")
             if fired and _mp:
                 if lv["type"] == "down" and _mp < lv["price"]:
                     fired = False
@@ -2873,29 +2899,35 @@ def build_fast():
         r = rt.get(it["code"])
         if not r:
             continue
+        _hits = []
         for lv in it.get("levels", []):
             _px = level_price(it["code"], lv)
             if not _px:
                 continue
-            lv = dict(lv, _px=_px)
-            key = "fast|%s|%s|%.4f" % (it["code"], lv["type"], _px)
-            _, fired = level_status(r["price"], lv)
-            # 穿越判定（2026-11-12 修重复播报）：只在"今天第一次从另一侧穿过来"时报
-            # 前收已在同侧 = 早就破了/早就在上方，不再重复报（那种持续状态交给 pending 块）
+            lv2 = dict(lv, _px=_px)
+            key = "lv|%s|%s|%.4f" % (it["code"], lv["type"], _px)
+            _, fired = level_status(r["price"], lv2)
             prev = r.get("prev")
             if fired and prev:
-                if lv["type"] == "down" and prev < lv["price"]:
+                if lv["type"] == "down" and prev < _px:
                     fired = False
-                if lv["type"] == "up" and prev >= lv["price"]:
+                if lv["type"] == "up" and prev >= _px:
                     fired = False
             if fired and key not in state["fired"]:
                 state["fired"].append(key)
-                alerts.append("🔴 **%s %.3f** %s **%.3f** → %s（【%s】）" % (
-                    it["name"], r["price"], "上破" if lv["type"] == "up" else "跌破",
-                    _px, lv["desc"], lv.get("ref", "")))
+                _hits.append((lv, _px))
             elif not fired and key in state["fired"]:
-                state["fired"].remove(key)      # 回到位内 → 解除，下次可再报
-    # 只在真有告警时落盘：state 存在仓库里，每次都写 = 每分钟一个 commit，把历史灌满
+                state["fired"].remove(key)
+        _ups = [x for x in _hits if x[0]["type"] == "up"]
+        _dns = [x for x in _hits if x[0]["type"] == "down"]
+        if _ups:
+            _lv, _px = max(_ups, key=lambda x: x[1])
+            alerts.append("🔴 **%s %.3f** 上破 **%.3f** → %s（【%s】）" % (
+                it["name"], r["price"], _px, _lv["desc"], _lv.get("ref", "")))
+        if _dns:
+            _lv, _px = min(_dns, key=lambda x: x[1])
+            alerts.append("🔴 **%s %.3f** 跌破 **%.3f** → %s（【%s】）" % (
+                it["name"], r["price"], _px, _lv["desc"], _lv.get("ref", "")))
     if alerts:
         save_state(state)
     return "\n\n".join(alerts) if alerts else None
@@ -2914,6 +2946,12 @@ def build_monitor():
             for lv in CFG.get("market", {}).get("levels", []):
                 key = "market|level|%s|%s" % (lv["type"], lv["price"])
                 st, fired = level_status(mkrt["price"], lv)
+                _mp = mkrt.get("prev")
+                if fired and _mp:
+                    if lv["type"] == "down" and _mp < lv["price"]:
+                        fired = False
+                    if lv["type"] == "up" and _mp >= lv["price"]:
+                        fired = False
                 if fired and key not in state["fired"]:
                     state["fired"].append(key)
                     alerts.append(("🔴 <font color=\"red\">**【上证指数】现价 %.2f %s %.2f**</font>\n**动作：%s**（【%s】）" % (
@@ -3059,27 +3097,6 @@ def build_monitor():
                     save_state(state)
     except Exception:
         pass
-    # 市场阶段迁移播报（状态机）
-    try:
-        _rn, _rname, _rtip, _rpos, _rev = regime()
-        _prev = state.get("regime")
-        if _rn and _prev and _rn != _prev and "regime|move" not in state["fired"]:
-            state["fired"].append("regime|move")
-            _SWITCH = {
-                (1, 3): "**防守 → 抄底**", (2, 3): "**防守 → 抄底**",
-                (3, 4): "**抄底 → 持有**", (4, 5): "**持有 → 趋势加仓**",
-                (5, 6): "**持有 → 分批止盈**", (6, 7): "**止盈 → 清仓**",
-                (7, 1): "**清仓 → 空仓防守**", (3, 1): "**抄底失败 → 退回防守**",
-                (4, 1): "**修复失败 → 退回防守**",
-            }
-            _sw = _SWITCH.get((_prev, _rn), "阶段切换")
-            alerts.append(("🔄 【市场阶段迁移 %s → %s·%s】\n**操作性质：%s**｜仓位上限 %d 成\n%s\n"
-                "> %s" % (_prev, _rn, _rname, _sw, _rpos, _rtip, _rev), "regime|move", "regime"))
-        if _rn:
-            state["regime"] = _rn
-        save_state(state)
-    except Exception:
-        pass
     # 止盈 / 别参与（用户 10-23：好行情要提醒止盈，末期要提醒别追）
     try:
         for _lvl, _msg in profit_signal():
@@ -3122,29 +3139,30 @@ def build_monitor():
             save_state(state)
     except Exception:
         pass
-    # 情绪维度（2026-10-23 新增，用户要求：冰点提示打最后一笔仓位）
+    # 恐慌性买点（曲线超哥 2026-12-25：四指数同步中阴 + 跌停/跌超7%家数成倍增加 → 左侧试仓）
     try:
-        _se = sentiment()
-        _zt, _dt = _se.get("zt"), _se.get("dt")
-        if _zt is not None and _dt is not None:
-            if (_dt >= 40 or _zt <= 20) and "sent|ice" not in state["fired"]:
-                state["fired"].append("sent|ice")
-                alerts.append(("🧊 【情绪冰点】涨停 **%d** 家 ／ 跌停 **%d** 家\n"
-                    "**冰点=底部特征，可以打最后一笔仓位**（用户定义）：\n"
-                    "- 做法：把计划仓位的**最后 2-3 成**分两批——今天先打一半，**明天不破今日低点再补另一半**\n"
-                    "- 前提：指数当日必须**放量**（成交额较昨日放大），缩量冰点只能看不能买" % (_zt, _dt), "sent|ice", "sent|ice"))
-            if (_zt >= 100 or _se.get("max_lb", 0) >= 7) and "sent|hot" not in state["fired"]:
-                state["fired"].append("sent|hot")
-                alerts.append(("🔥 【情绪过热】涨停 **%d** 家 ／ 最高 **%d** 连板\n"
-                    "过热=减仓信号：别在这里加仓，涨得最猛的先减 1/3（s2）" % (_zt, _se.get("max_lb", 0)), "sent|hot", "sent|hot"))
-            # 板块效应：涨停集中度 ≥5 家 → 主线提示（用户要求"某个板块突然放量也要提示"）
-            _sn, _sc = _se.get("top_sector_n", 0), _se.get("top_sector")
-            if _sc and _sn >= 5:
-                _k = "sent|sector|" + str(_sc)
-                if _k not in state["fired"]:
-                    state["fired"].append(_k)
-                    alerts.append(("🎯 【板块效应】**%s** 涨停 **%d** 家（全市场涨停 %d 家）\n"
-                        "这是资金主攻方向——按「穿越性」标准验证它是不是主线（抗跌/独立/弹性/资金占比）" % (_sc, _sn, _zt), _k, "sent|sector"))
+        _bd = breadth()
+        _hist = state.setdefault("breadth_hist", {})
+        _today = datetime.datetime.now(BJ).date().isoformat()
+        _dt, _dn7 = _bd.get("dt"), _bd.get("dn7")
+        if _dt is not None and _dn7 is not None:
+            _prev = [v for d, v in sorted(_hist.items()) if d < _today][-3:]
+            _avg_dt = (sum(x.get("dt", 0) for x in _prev) / float(len(_prev))) if _prev else None
+            _avg_dn7 = (sum(x.get("dn7", 0) for x in _prev) / float(len(_prev))) if _prev else None
+            _four = realtime(["sh000001", "sz399001", "sz399006", "sh000688"])
+            _all_down = len(_four) == 4 and all((v.get("chg") or 0) <= -1.0 for v in _four.values())
+            _grow_dt = bool(_avg_dt is not None and _dt >= max(_avg_dt * 2, _avg_dt + 5))
+            _grow_dn7 = bool(_avg_dn7 is not None and _dn7 >= max(_avg_dn7 * 2, _avg_dn7 + 10))
+            if _all_down and _grow_dt and _grow_dn7 and "panic|buy" not in state["fired"]:
+                state["fired"].append("panic|buy")
+                alerts.append(("🩸 **【恐慌性买点·曲线超哥条件】**\n四指数同步中阴；**跌停 %d 家**（前3日均 %.0f 家，×%.1f）｜**跌超7%% %d 家**（前3日均 %.0f 家，×%.1f）\n"
+                    "> 按 8.5：恐慌盘成倍增加 → 左侧信号，**小仓试**（还没确认）；收盘放量才算，别一次打满"
+                    % (_dt, _avg_dt or 0, (_dt / _avg_dt) if _avg_dt else 0, _dn7, _avg_dn7 or 0, (_dn7 / _avg_dn7) if _avg_dn7 else 0),
+                    "panic|buy", "panic"))
+            _hist[_today] = {"dt": _dt, "dn7": _dn7}
+            if len(_hist) > 10:
+                for _k in sorted(_hist)[:-10]:
+                    _hist.pop(_k, None)
             save_state(state)
     except Exception:
         pass
@@ -3219,23 +3237,49 @@ def build_monitor():
         r = rt.get(code)
         if not r:
             continue
-        # 1) 关键位
+        # 1) 关键位（2026-12-29：同一次只执行最新一档；与 fast 共用 fired 键防重复）
+        _lv_hits = []
         for lv in item.get("levels", []):
-            key = "%s|level|%s|%s" % (code, lv["type"], lv["price"])
-            st, fired = level_status(r["price"], lv)
+            _px = level_price(code, lv)
+            if not _px:
+                continue
+            lv2 = dict(lv, _px=_px)
+            key = "lv|%s|%s|%.4f" % (code, lv["type"], _px)
+            st, fired = level_status(r["price"], lv2)
+            _mp = r.get("prev")
+            if fired and _mp:
+                if lv["type"] == "down" and _mp < _px:
+                    fired = False
+                if lv["type"] == "up" and _mp >= _px:
+                    fired = False
             if fired and key not in state["fired"]:
                 state["fired"].append(key)
-                alerts.append(("🔴 <font color=\"red\">**【%s】现价 %.3f %s关键位 %.3f**</font>\n**动作：%s**（%s【%s】）" % (
-                    name, r["price"], "跌破" if lv["type"] == "down" else "上破",
-                    lv["price"], lv["desc"], lv.get("note", ""), lv.get("ref", "")),
-                    key, "%s|level|%s" % (code, lv["type"])))
-        # 2) 日线信号（盘中动态K线）
+                _lv_hits.append((lv, _px))
+        _ups = [x for x in _lv_hits if x[0]["type"] == "up"]
+        _dns = [x for x in _lv_hits if x[0]["type"] == "down"]
+        for _lv, _px in ([max(_ups, key=lambda x: x[1])] if _ups else []) + ([min(_dns, key=lambda x: x[1])] if _dns else []):
+            alerts.append(("🔴 <font color=\"red\">**【%s】现价 %.3f %s关键位 %.3f**</font>\n**动作：%s**（%s【%s】）" % (
+                name, r["price"], "跌破" if _lv["type"] == "down" else "上破",
+                _px, _lv["desc"], _lv.get("note", ""), _lv.get("ref", "")),
+                "lv|%s|%s|%.4f" % (code, _lv["type"], _px), "%s|level|%s" % (code, _lv["type"])))
+        # 2) 日线信号（盘中动态K线）——昨天已出现过的同信号不重复报
         try:
-            sg = signals(kline(code))
+            _ks = kline(code)
+            sg = signals(_ks)
+            _prev_hits = set()
+            if len(_ks) > 2:
+                _psg = signals(_ks[:-1])
+                if _psg:
+                    _prev_hits = {n for n, _ in _psg["hits"]}
         except Exception:
             sg = None
+            _prev_hits = set()
         if sg and sg["hits"]:
             for no, desc in sg["hits"]:
+                if no.startswith("S"):
+                    continue          # 2026-12-29：卖点统一按卡片价位（config levels）提示，不再用旧 S 编号
+                if no in _prev_hits:
+                    continue
                 key = "%s|sig|%s|%s" % (code, no, sg["date"])
                 if key in state["fired"]:
                     continue
@@ -3290,29 +3334,6 @@ def build_monitor():
         alerts = _main
     except Exception:
         pass
-    # 每条预警开头都带上"大盘状态 + 攻防建议"（用户 2026-10-23 要求）
-    try:
-        _adv = attack_advice()
-        if _adv:
-            alerts.insert(0, (_adv, "adv|" + str(datetime.datetime.now(BJ).strftime("%H%M")), "adv"))
-    except Exception:
-        pass
-    # 重点摘要（用户 2026-10-25：把最重要的信息突出出来）
-    try:
-        _PRI = ("pulse", "leader", "regime", "nt", "sent", "gap", "pt", "volpace", "surge")
-        def _prio(a):
-            for _i, _p in enumerate(_PRI):
-                if (a[2] or "").startswith(_p):
-                    return _i
-            return 99
-        _core = [a for a in alerts if a[2] != "adv" and _prio(a) < 99]
-        if _core:
-            _best = sorted(_core, key=_prio)[0]
-            _first_line = [l for l in _best[0].splitlines() if l.strip()][0]
-            _first_line = _first_line.replace('<font color="red">', '').replace('</font>', '').replace('**', '')
-            alerts.insert(1, ("**⚡ 重点：%s**" % _first_line[:60], "top|" + str(id(_best)), "top"))
-    except Exception:
-        pass
     # 去重：按「涨幅变化幅度」判定（用户 2026-10-25 定）
     # 规则：同一标的，只有当涨幅比上次推送时变化 ≥2 个点（或方向反转）才再报；
     #      变化 <2 点视为"同一意思"，静默。这样既灵敏又不重复。
@@ -3355,7 +3376,21 @@ def build_monitor():
         print("去重：涨幅变化不足 2 个点，静默")
         return None
     t = datetime.datetime.now(BJ).strftime("%H:%M")
-    return "## 触发告警 %s\n\n" % t + "\n\n---\n\n".join(final)
+    _bdline = ""
+    try:
+        _bd = breadth()
+        _hl = []
+        if _bd.get("zt") is not None or _bd.get("dt") is not None:
+            _hl.append("涨停 %s 家 / 跌停 %s 家" % (_bd.get("zt", "?"), _bd.get("dt", "?")))
+        if _bd.get("up7") is not None or _bd.get("dn7") is not None:
+            _hl.append("涨超7%% %s 家 / 跌超7%% %s 家" % (_bd.get("up7", "?"), _bd.get("dn7", "?")))
+        _bdline = " ｜ ".join(_hl)
+    except Exception:
+        _bdline = ""
+    _head = "## 触发告警 %s\n\n" % t
+    if _bdline:
+        _head += "**" + _bdline + "**\n\n"
+    return _head + "\n\n---\n\n".join(final)
 
 
 # ---------------- 入口 ----------------
@@ -3384,7 +3419,7 @@ if __name__ == "__main__":
         elif mode == "fast":
             _c = build_fast()
             if _c:
-                push("【触发告警·分钟级】" + now, _c)
+                push("【触发告警】" + now, _c)
             else:
                 print("[%s] fast 无触发" % now)
         elif mode == "intraday":
@@ -3416,7 +3451,7 @@ if __name__ == "__main__":
         elif mode == "close":
             if datetime.datetime.now(BJ).weekday() == 4:      # 周五 → 周复盘
                 _c = build_week()
-                push("【本周复盘+下周预案】" + now, _c)
+                push("【本周复盘】" + now, _c)
                 save_archive("周复盘", _c)
             else:
                 _c = build_close()
