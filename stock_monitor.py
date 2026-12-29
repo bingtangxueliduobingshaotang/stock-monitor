@@ -1964,9 +1964,87 @@ def open_mode(r):
     return "中性", "开%.1f%%/现%.1f%% → 方向不明，等" % (gap, chg)
 
 
+def _tail_decisions():
+    """14:50 尾盘定局：汇总该票今天触发的所有信号，只给一个结论
+    优先级：收盘站上 60 日线 + 当日出 B 信号 → B 信号胜出（早盘均线减仓档作废）；
+            否则跌破关键位 → 按最狠一档；否则上破档 → 按最新一档减仓。
+    """
+    try:
+        st = load_state()
+    except Exception:
+        st = {}
+    fired = st.get("fired") or []
+    if not fired:
+        return []
+    out = []
+    for item in POOL:
+        code = item["code"]
+        name = item["name"]
+        ups, dns, sigs = [], [], []
+        for k in fired:
+            if code not in k:
+                continue
+            parts = k.split("|")
+            if "|sig|" in k and len(parts) >= 3:
+                sigs.append(parts[2])
+            elif k.startswith("lv|") or k.startswith("fast|") or k.startswith(code + "|level|"):
+                try:
+                    typ = parts[2]
+                    px = float(parts[3])
+                    (ups if typ == "up" else dns).append(px)
+                except Exception:
+                    pass
+        sigs = sorted(set(sigs))
+        ups, dns = sorted(set(ups)), sorted(set(dns))
+        if not (ups or dns or sigs):
+            continue
+        try:
+            r = realtime([code]).get(code) or {}
+            sg = signals(kline(code))
+        except Exception:
+            r, sg = {}, None
+        close = r.get("price") or (sg["close"] if sg else 0)
+        m60 = sg["m60"] if sg else None
+        b_sigs = [x for x in sigs if x.startswith("B")]
+        s_sigs = [x for x in sigs if x.startswith("S")]
+        s_txt = []
+        if ups:
+            s_txt.append("上破 " + "/".join("%.2f" % x for x in ups))
+        if dns:
+            s_txt.append("跌破 " + "/".join("%.2f" % x for x in dns))
+        if sigs:
+            s_txt.append("信号 " + "、".join(sigs))
+        if b_sigs and (m60 is None or close >= m60):
+            vr = r.get("vr") or 0
+            vol = "放量" if vr >= 1.2 else "缩量"
+            dec = "**执行 %s（持有为主）**；早盘均线减仓档作废。%s站上 → 只持有不加；跌破 %.2f 恢复减半" % (
+                "、".join(b_sigs), vol, m60 or 0)
+        elif dns and (not ups or min(dns) < close):
+            dec = "**跌破关键位：按最低一档处理（全清/减半）**"
+        elif ups:
+            dec = "**按最新一档减仓**（同时多档只执行最高的那档）"
+        elif s_sigs:
+            dec = "**按卖出信号处理**"
+        else:
+            dec = "**按信号执行**"
+        out.append("- **%s**：今日信号 %s → %s" % (name, "；".join(s_txt), dec))
+    if not out:
+        return []
+    return ["**🎯 今日决策（尾盘定局）**", ""] + out + [""]
+
+
 def build_intraday(tag):
     rt = realtime([i["code"] for i in POOL])
     lines = ["## 策略池中盘对策（%s）" % tag, ""]
+    # ===== 14:50 尾盘定局（用户 2026-12-29：尾盘这一班要给唯一结论）=====
+    try:
+        _nw = datetime.datetime.now(BJ)
+        if _nw.hour * 60 + _nw.minute >= 14 * 60 + 45:
+            _td = _tail_decisions()
+            if _td:
+                lines += _td
+    except Exception:
+        pass
     # ===== 开盘性质（9:25-10:00 才有意义，2026-11-09 加）=====
     try:
         _hm = datetime.datetime.now(BJ).strftime("%H%M")
@@ -2784,22 +2862,6 @@ def build_fast():
     state = load_state()
     rt = realtime([i["code"] for i in POOL])
     alerts = []
-    mk = realtime(["sh000001"]).get("sh000001")
-    if mk:
-        for lv in CFG.get("market", {}).get("levels", []):
-            key = "market|level|%s|%s" % (lv["type"], lv["price"])
-            _, fired = level_status(mk["price"], lv)
-            _mp = mk.get("prev")
-            if fired and _mp:
-                if lv["type"] == "down" and _mp < lv["price"]:
-                    fired = False
-                if lv["type"] == "up" and _mp >= lv["price"]:
-                    fired = False
-            if fired and key not in state["fired"]:
-                state["fired"].append(key)
-                alerts.append("🔴 **上证 %.2f** %s **%.0f** → %s（【%s】）" % (
-                    mk["price"], "上破" if lv["type"] == "up" else "跌破",
-                    lv["price"], lv["desc"], lv.get("ref", "")))
     for it in POOL:
         r = rt.get(it["code"])
         if not r:
@@ -2839,211 +2901,14 @@ def build_fast():
 
 
 def build_monitor():
-    """盘中监控：仅在有新触发时返回内容，否则 None"""
+    """盘中监控（2026-12-29 用户意见大瘦身）
+    只保留：策略池个股「关键位触发 + B 类信号」+ 曲线超哥恐慌性买点。
+    不再推：大盘/市场状态、龙头异动、分钟级脉冲、银行券商宁德、板块效应、缺口、国家队、量能分档、小盘。
+    """
     state = load_state()
     rt = realtime([i["code"] for i in POOL])
     alerts = []
-    _MODE = market_mode()   # 市场状态（strong/weak/normal）——决定个股信号放宽还是收紧
-    # 大盘关键位（config 的 market 段；2026-10-16 验证日布置）
-    try:
-        mkrt = realtime(["sh000001"]).get("sh000001")
-        if mkrt:
-            for lv in CFG.get("market", {}).get("levels", []):
-                key = "market|level|%s|%s" % (lv["type"], lv["price"])
-                st, fired = level_status(mkrt["price"], lv)
-                _mp = mkrt.get("prev")
-                if fired and _mp:
-                    if lv["type"] == "down" and _mp < lv["price"]:
-                        fired = False
-                    if lv["type"] == "up" and _mp >= lv["price"]:
-                        fired = False
-                if fired and key not in state["fired"]:
-                    state["fired"].append(key)
-                    alerts.append(("🔴 <font color=\"red\">**【上证指数】现价 %.2f %s %.2f**</font>\n**动作：%s**（【%s】）" % (
-                        mkrt["price"], "上破" if lv["type"] == "up" else "跌破",
-                        lv["price"], lv["desc"], lv.get("ref", "")), key, "market|level|" + lv["type"]))
-            save_state(state)
-    except Exception:
-        pass
-    # 银行 5 日线信号（小寒"右侧信号"；与 Q8 框架互证）
-    try:
-        bkbars = kline("sz399986", 10)
-        bkrt = realtime(["sz399986"]).get("sz399986")
-        if bkrt and len(bkbars) >= 5:
-            ma5 = sum(b[2] for b in bkbars[-5:]) / 5.0
-            key = "bank|ma5|break"
-            if bkrt["price"] < ma5 * 0.995:
-                if key not in state["fired"]:
-                    state["fired"].append(key)
-                    if _ref_ok(state):
-                        alerts.append(("🔵 【中证银行】现价 %.2f **跌破 5 日线**（MA5 %.2f）\n**小寒右侧信号出现**：资金或开始从防御切换——关注科技/证券承接（Q8 框架）" % (bkrt["price"], ma5), key, "bank|ma5"))
-            else:
-                if key in state["fired"]:
-                    state["fired"].remove(key)
-            save_state(state)
-    except Exception:
-        pass
-    # 券商风向标（强龙：等券商，定进退）——券商 ETF 涨跌幅绝对值 ≥1.5% 或站上/跌破 5 日线
-    try:
-        _qb = realtime(["sh512000"]).get("sh512000")
-        if _qb:
-            _kb = kline("sh512000", 10)
-            _ma5 = sum(b[2] for b in _kb[-5:]) / 5.0 if len(_kb) >= 5 else None
-            _k1 = "broker|move"
-            _k2 = "broker|ma5|up"
-            _k3 = "broker|ma5|down"
-            if _ma5:
-                if _qb["price"] >= _ma5 and _k2 not in state["fired"]:
-                    state["fired"].append(_k2)
-                    if _ref_ok(state):
-                        alerts.append(("🟡 【券商ETF】%.3f **站上 5 日线**（MA5 %.3f，%+.2f%%）\n**强龙口径**：券商动了=右侧信号（「等券商，定进退」）→ 看能否放量确认" % (_qb["price"], _ma5, _qb["chg"]), _k2, "broker|ma5"))
-                    if _k3 in state["fired"]:
-                        state["fired"].remove(_k3)
-                elif _qb["price"] < _ma5 and _k3 not in state["fired"]:
-                    state["fired"].append(_k3)
-                    if _ref_ok(state):
-                        alerts.append(("🔵 【券商ETF】%.3f **跌破 5 日线**（MA5 %.3f，%+.2f%%）\n风向标转弱：右侧信号消失，注意题材退潮" % (_qb["price"], _ma5, _qb["chg"]), _k3, "broker|ma5"))
-                    if _k2 in state["fired"]:
-                        state["fired"].remove(_k2)
-            if abs(_qb["chg"]) >= 1.5 and _k1 not in state["fired"]:
-                state["fired"].append(_k1)
-                if _ref_ok(state):
-                    alerts.append(("🟡 【券商ETF】异动 **%+.2f%%**（现 %.3f）\n**强龙：券商是风向标**——先看是不是它带头，再决定追不追" % (_qb["chg"], _qb["price"]), _k1, "broker|move"))
-            save_state(state)
-    except Exception:
-        pass
-    # 创业板/宁德先行（小寒：宁德带崩创业板）
-    try:
-        _qm = realtime(["sz399006", "sz300750"])
-        _cy = _qm.get("sz399006")
-        _nd = _qm.get("sz300750")
-        if _cy and _cy["chg"] <= -1.5:
-            _k = "cyb|drop"
-            if _k not in state["fired"]:
-                state["fired"].append(_k)
-                if _ref_ok(state):
-                    alerts.append(("🔵 【创业板指】**%+.2f%%**（现 %.2f）\n小寒口径：**宁德带崩创业板**——先看宁王，再看题材；创业板破位，小票别硬扛" % (_cy["chg"], _cy["price"]), _k, "cyb|drop"))
-        if _nd:
-            _kn = kline("sz300750", 10)
-            _nma = sum(b[2] for b in _kn[-5:]) / 5.0 if len(_kn) >= 5 else None
-            if _nma and _nd["price"] < _nma:
-                _k = "ningde|ma5|down"
-                if _k not in state["fired"]:
-                    state["fired"].append(_k)
-                    if _ref_ok(state):
-                        alerts.append(("🔵 【宁德时代】%.2f **跌破 5 日线**（MA5 %.2f，%+.2f%%）\n创业板先行指标转弱（小寒：「宁德带崩创业板」）" % (_nd["price"], _nma, _nd["chg"]), _k, "ningde|ma5"))
-            elif _nma and "ningde|ma5|down" in state["fired"]:
-                state["fired"].remove("ningde|ma5|down")
-        save_state(state)
-    except Exception:
-        pass
-    # 全市场同步异动（用户 10-23：13:00 开盘所有板块一起拉，这种特殊要播报）
-    try:
-        _sg, _n = market_surge()
-        if _sg and "surge|all" not in state["fired"]:
-            state["fired"].append("surge|all")
-            alerts.append(("🚨 【全市场同步异动】%d 个宽基同时拉升\n%s\n"
-                "**含义**：不是单板块护盘，是资金集体进场（主动性行情）——这种异动优先级高于个股信号，"
-                "先看宽基能否收住，再决定跟不跟个股" % (_n, _sg), "surge|all", "surge|all"))
-            save_state(state)
-    except Exception:
-        pass
-    # 龙头异动（宁王/华天/中信等：龙头先动，板块才动）
-    try:
-        _lm = leader_move()
-        for _name, _dir, _tag, _t, _ratio, _amt, _c5 in _lm:
-            _k3 = "leader|%s|%s" % (_name, _t)
-            if _k3 in state["fired"]:
-                continue
-            state["fired"].append(_k3)
-            alerts.append(("🐲 【龙头异动】**%s**（%s）%s\n%s **%s**：该分钟成交 **%.1f 亿**（均额 %.1f 倍），5 分钟 **%+.2f%%**\n"
-                "> 龙头先动、板块才动——看它的方向能不能带动同板块"
-                % (_name, _tag, _t, _dir, _t, _amt, _ratio, _c5), _k3, "leader"))
-        save_state(state)
-    except Exception:
-        pass
-    # 分钟级脉冲放量（最高优先级：一两分钟内的快速放量）
-    try:
-        _hits = volume_pulse()
-        if _hits:
-            _last = _hits[-1]
-            _k2 = "pulse|" + _last[0]
-            if _k2 not in state["fired"]:
-                state["fired"].append(_k2)
-                _segs = "；".join("%s %s倍/%.1f亿" % (h[0], h[1], h[2]) for h in _hits[-3:])
-                alerts.append(("⚡ 【分钟级脉冲放量】%s\n最近一笔：**%s 的 %.0f 亿**（前 20 分钟均量 **%.1f 倍**），"
-                    "当时价 %.2f（%+.2f%%）\n"
-                    "> **这是最重要的信号**：一两分钟内突然放量 = 有资金在扫货/砸盘。"
-                    "配合方向看——拉升中的脉冲=进攻，下跌中的脉冲=出货或恐慌" % (_segs, _last[0], _last[2], _last[1], _last[3], _last[4]),
-                    _k2, "pulse"))
-                save_state(state)
-    except Exception:
-        pass
-    # 量能节奏（5 个检查点：10:30 / 11:00 / 13:30 / 14:00 / 14:30）
-    try:
-        _hmz = datetime.datetime.now(BJ).strftime("%H:%M")
-        if _hmz in ("10:30", "11:00", "13:30", "14:00", "14:30"):
-            _ratio, _amt, _full, _pg = vol_pace()
-            if _ratio is not None:
-                _k = "volpace|" + _hmz
-                if _k not in state["fired"]:
-                    if _ratio >= 1.3:
-                        state["fired"].append(_k)
-                        alerts.append(("📊 【量能明显放大】当前 **%.2f 万亿**（进度 %.0f%%），"
-                            "比过去 5 日同期 **高 %.0f%%**，推算全天约 **%.2f 万亿**\n"
-                            "> 放量=资金在进，配合阶段判断：若是阶段 2→3，这就是反扑的燃料"
-                            % (_amt, _pg, (_ratio - 1) * 100, _full), _k, "volpace"))
-                    elif _ratio <= 0.7:
-                        state["fired"].append(_k)
-                        alerts.append(("📉 【量能明显萎缩】当前 **%.2f 万亿**（进度 %.0f%%），"
-                            "比过去 5 日同期 **低 %.0f%%**，推算全天约 **%.2f 万亿**\n"
-                            "> 缩量=没人接，别指望大涨；缩量下的反弹都是反抽"
-                            % (_amt, _pg, (1 - _ratio) * 100, _full), _k, "volpace"))
-                    save_state(state)
-    except Exception:
-        pass
-    # 止盈 / 别参与（用户 10-23：好行情要提醒止盈，末期要提醒别追）
-    try:
-        for _lvl, _msg in profit_signal():
-            _k = "pt|" + _lvl
-            if _k not in state["fired"]:
-                state["fired"].append(_k)
-                alerts.append((_msg, _k, "pt"))
-        save_state(state)
-    except Exception:
-        pass
-    # 缺口三定律（周老师 10-23：第1个逃、第2个等、第3个加）
-    try:
-        _gn, _gtip = gap_rule()
-        if _gn and _gn >= 2:
-            _gk = "gap|n|%d" % _gn
-            if _gk not in state["fired"]:
-                state["fired"].append(_gk)
-                _glist = gap_count()[-4:]
-                _gseg = "、".join("%s(%.0f点,%s)" % (d[5:], p, t) for d, p, t in _glist)
-                alerts.append(("🕳 【向下跳空第 %d 个】%s\n按**缺口三定律**（周老师）：%s\n"
-                    "- 依据：第 1 个是破位（逃）、第 2 个是加速（等）、**第 3 个是衰竭（加）**"
-                    % (_gn, _gseg, _gtip), _gk, "gap"))
-                save_state(state)
-    except Exception:
-        pass
-    # 国家队入场（用户 10-23：宽基 ETF 突然放量 = 国家队在买，等它入场我们再入场）
-    try:
-        _lvl, _nt, _rows = national_team()
-        _k = "nt|" + str(_lvl)
-        if _lvl and _k not in state["fired"]:
-            state["fired"].append(_k)
-            _head = ("🚨 【宽基ETF集体放量 → **疑似国家队入场**】" if _lvl == "confirm"
-                     else "🟡 【宽基ETF明显放量 → 资金异动预警】")
-            _body = ("**这是博反弹的入场信号（b30）**：国家队筑底买的就是这些宽基，ETF 放量=真金白银。\n"
-                     "- 动作：试仓 1/3-1/2，**不必等均线多头**（暴跌后本来就是空头）\n"
-                     "- 目标：反抽 5 日线/前高；**跌破当日低点立刻走**" if _lvl == "confirm"
-                     else "宽基放量但还没到极端（2.5 倍）——**候选信号，盯住**：若尾盘继续放大或明日再放，就升级为国家队入场。\n"
-                          "- 现在可以做的是：把想博反弹的标的选好，等确认（b30）")
-            alerts.append((_head + "\n" + _nt + "\n" + _body, _k, "nt"))
-            save_state(state)
-    except Exception:
-        pass
+    _MODE = market_mode()
     # 恐慌性买点（曲线超哥 2026-12-25：四指数同步中阴 + 跌停/跌超7%家数成倍增加 → 左侧试仓）
     try:
         _bd = breadth()
@@ -3069,72 +2934,6 @@ def build_monitor():
                 for _k in sorted(_hist)[:-10]:
                     _hist.pop(_k, None)
             save_state(state)
-    except Exception:
-        pass
-    # 小盘/游资信号（强龙：微盘股创新高+高标=游资在场；微盘无公开指数，用中证1000代理）
-    try:
-        _kb = kline("sh000852", 30)
-        _qz = realtime(["sh000852"]).get("sh000852")
-        if _qz and len(_kb) >= 21:
-            _hi = max(b[3] for b in _kb[-21:-1])
-            _lo = min(b[4] for b in _kb[-21:-1])
-            if _qz["price"] > _hi:
-                _k = "small|newhigh"
-                if _k not in state["fired"]:
-                    state["fired"].append(_k)
-                    if _ref_ok(state):
-                        alerts.append(("🟡 【中证1000】%.2f **创 20 日新高**（前高 %.2f，%+.2f%%）\n**强龙口径**：小盘创新高=游资在做（机构没动）→ 题材活跃期，可跟强势股；但别追高" % (_qz["price"], _hi, _qz["chg"]), _k, "small|newhigh"))
-            elif _qz["price"] < _lo:
-                _k = "small|newlow"
-                if _k not in state["fired"]:
-                    state["fired"].append(_k)
-                    if _ref_ok(state):
-                        alerts.append(("🔵 【中证1000】%.2f **创 20 日新低**（前低 %.2f，%+.2f%%）\n游资退潮/小盘杀跌 → 题材退潮期，仓位往权重靠" % (_qz["price"], _lo, _qz["chg"]), _k, "small|newlow"))
-            save_state(state)
-    except Exception:
-        pass
-    # 量能分档（b26 多口径）：11:00 / 14:00 检查两市成交额，跨档提示一次
-    try:
-        _hm = datetime.datetime.now(BJ).strftime("%H:%M")
-        if _hm in ("11:00", "14:00"):
-            _raw = http_get("https://qt.gtimg.cn/q=sh000001,sz399001", gbk=True)
-            _amt = 0.0
-            for _line in _raw.strip().split(";"):
-                if '="' not in _line:
-                    continue
-                _p = _line.split('="')[1].strip('"').split("~")
-                if len(_p) > 37:
-                    try:
-                        _amt += float(_p[37]) * 10000  # 万元 → 元
-                    except Exception:
-                        pass
-            if _amt > 0:
-                _yi = _amt / 100000000.0
-                try:
-                    _shp = realtime(["sh000001"]).get("sh000001")
-                    _need = vol_threshold(_shp["price"]) if _shp else 1.7
-                except Exception:
-                    _need = 1.7
-                _tier = None
-                _okv, _gdv, _cfv, _src, _same = vol_ref(_need and _shp["price"] if _shp else None)
-                if _yi >= _cfv * 10000:
-                    _tier = ("vol|tier|17", "🔥 量能 **%.2f 万亿** ≥ 确认级 %.1f 万亿（%s）——底部确认量" % (_yi / 10000, _cfv, _src))
-                elif _yi >= _gdv * 10000:
-                    _tier = ("vol|tier|18", "⚡ 量能 **%.2f 万亿** ≥ 达标 %.1f 万亿（%s）——可反攻" % (_yi / 10000, _gdv, _src))
-                elif _yi >= _okv * 10000:
-                    _tier = ("vol|tier|17", "🔥 量能 **%.2f 万亿** ≥ 及格 %.1f 万亿（%s）——能做" % (_yi / 10000, _okv, _src))
-                elif _yi >= 15000:
-                    _tier = ("vol|tier|15", "⚡ 量能 **%.2f 万亿** ≥ 1.5 万亿（邹老师门槛）——够做，但没到 1.7" % (_yi / 10000))
-                elif _hm == "11:00" and _yi * 2 >= 17000:
-                    _tier = ("vol|tier|pace", "🚀 半日量 **%.2f 万亿**，推算全天约 **%.2f 万亿**（≥1.7 万亿门槛）——放量确认，可动手（老刘：长下影阳线+量能达标=底部条件）" % (_yi / 10000, _yi * 2 / 10000))
-                elif _hm == "14:00" and _yi * 1.15 >= 17000:
-                    _tier = ("vol|tier|pace", "🚀 14:00 量已 **%.2f 万亿**，推算全天约 **%.2f 万亿**（≥1.7 万亿）——放量确认" % (_yi / 10000, _yi * 1.15 / 10000))
-                elif _hm == "11:00" and _yi < 12000:
-                    _tier = ("vol|tier|low", "⚠️ 半日量能仅 **%.2f 万亿**——量能不足，今天大概率还是「磨」（b26）" % (_yi / 10000))
-                if _tier and _tier[0] not in state["fired"]:
-                    state["fired"].append(_tier[0])
-                    alerts.append(("📊 " + _tier[1], _tier[0], "vol|tier"))
-                    save_state(state)
     except Exception:
         pass
     for item in POOL:
@@ -3224,62 +3023,7 @@ def build_monitor():
     if not alerts:
         print("无新触发")
         return None
-    # 通知分级：P2 参考级单次最多 3 条、当日累计最多 6 条（用户 2026-10-23 要求优化通知）
-    try:
-        _p2 = [a for a in alerts if alert_level(a[2]) == "P2"]
-        _main = [a for a in alerts if alert_level(a[2]) != "P2"]
-        _p2_used = state.get("p2_cnt", 0)
-        _p2_keep = max(0, min(3, 6 - _p2_used))
-        if _p2:
-            _main += _p2[:_p2_keep]
-            if len(_p2) > _p2_keep:
-                _main.append(("…另有 %d 条参考信号（%s）未展开，避免刷屏" % (
-                    len(_p2) - _p2_keep, "、".join(a[2].split("|")[0] for a in _p2[_p2_keep:])), "p2cut|" + str(len(_p2)), "P2CUT"))
-            state["p2_cnt"] = _p2_used + len(_p2[:_p2_keep])
-        alerts = _main
-    except Exception:
-        pass
-    # 去重：按「涨幅变化幅度」判定（用户 2026-10-25 定）
-    # 规则：同一标的，只有当涨幅比上次推送时变化 ≥2 个点（或方向反转）才再报；
-    #      变化 <2 点视为"同一意思"，静默。这样既灵敏又不重复。
-    import re as _re
-    _last = state.setdefault("last_chg", {})
-    _lastts = state.setdefault("last_ts", {})
-    _now = datetime.datetime.now(BJ)
-    final = []
-    for _a in alerts:
-        _text, _key, _sk = _a
-        _m = _re.search(r"^(sh|sz)\d{6}", _sk or "")
-        _code = _m.group(0) if _m else None
-        _chm = _re.search(r"([+-]?\d+\.?\d*)%", _text)
-        _chg = float(_chm.group(1)) if _chm else None
-        _ok = True
-        if _code and _chg is not None and _code in _last:
-            _prev = _last[_code]
-            _delta = abs(_chg - _prev)
-            _flip = (_prev > 0 > _chg) or (_prev < 0 < _chg)
-            _last_t = _lastts.get(_code)
-            _gap_min = 99
-            if _last_t:
-                try:
-                    _dt = datetime.datetime.fromisoformat(_last_t)
-                    if _dt.tzinfo is None:
-                        _dt = _dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
-                    _gap_min = (_now - _dt).total_seconds() / 60.0
-                except Exception:
-                    pass
-            _vpchg = "量价：" in _text and ("背离" in _text or "派" in _text or "别接" in _text)
-            if _delta < 2.0 and not _flip and not _vpchg and _gap_min < 30:
-                _ok = False           # 涨幅变化不够大且无量价背离 → 静默
-        if _ok:
-            if _code and _chg is not None:
-                _last[_code] = _chg
-                _lastts[_code] = _now.isoformat()
-            final.append(_text)
-    save_state(state)
-    if not final:
-        print("去重：涨幅变化不足 2 个点，静默")
-        return None
+    final = [a[0] for a in alerts]
     t = datetime.datetime.now(BJ).strftime("%H:%M")
     _bdline = ""
     try:
@@ -3292,7 +3036,7 @@ def build_monitor():
         _bdline = " ｜ ".join(_hl)
     except Exception:
         _bdline = ""
-    _head = "## 触发告警 %s\n\n" % t
+    _head = "## 触发告警 %s（信号提示，操作以 14:50 尾盘定局为准）\n\n" % t
     if _bdline:
         _head += "**" + _bdline + "**\n\n"
     return _head + "\n\n---\n\n".join(final)
