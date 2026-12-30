@@ -2043,6 +2043,15 @@ def build_intraday(tag):
             _td = _tail_decisions()
             if _td:
                 lines += _td
+            try:
+                _stt = load_state()
+                _bp_metrics(_stt)
+                save_state(_stt)
+                _bl = bp_status_line(_stt)
+                if _bl:
+                    lines += [_bl, ""]
+            except Exception:
+                pass
     except Exception:
         pass
     # ===== 开盘性质（9:25-10:00 才有意义，2026-11-09 加）=====
@@ -2932,26 +2941,22 @@ def _limit_down_count(date8):
     return (d.get("data") or {}).get("tc")
 
 
-def _buy_points(state):
-    """曲线超哥两个买点（2026-12-30 视频）→ 盘中播报
-    ① 恐慌性买点：四指数同步中阴 + 跌停家数 ≥ 前 10 日最高 ×2（B 成倍）+ 当日跌幅 ≥ A 的 0.8 倍
-    ② 确认性买点（14:30 后判）：
-         (a) 昨日恐慌 → 今日中阳反包昨阴
-         (b) 连阴（小阴小阳、≥2 根阴线）→ 今日中阳过掉前 2-3 根阴线实体
-    """
-    out = []
+def _bp_metrics(state):
+    """每日计算「两个买点」数据并存入 state.bp_metrics（不触发推送）"""
     today = datetime.datetime.now(BJ).date().isoformat()
     try:
         bd = breadth()
     except Exception:
         bd = {}
     dt = bd.get("dt")
+    m = {"date": today, "A": None, "B": None, "dt": dt, "up7": bd.get("up7"), "dn7": bd.get("dn7"),
+         "avg_drop": None, "all_down": None, "drop_ratio": None, "dt_ratio": None, "panic": False}
     rs = {}
     try:
         rs = realtime(["sh000001", "sz399001", "sz399006", "sh000688"])
     except Exception:
         pass
-    if len(rs) == 4 and dt is not None:
+    if len(rs) == 4:
         chgs = [v.get("chg") or 0.0 for v in rs.values()]
         avg_drop = -sum(chgs) / 4.0
         all_down = all(c <= -0.5 for c in chgs)
@@ -2962,27 +2967,49 @@ def _buy_points(state):
             ks = []
         prev_dates = [b[0] for b in ks if b[0] < today][-10:]
         hist = state.setdefault("dt_hist", {})
-        changed = False
         for day in prev_dates:
             if day not in hist:
                 try:
                     hist[day] = _limit_down_count(day.replace("-", ""))
-                    changed = True
                 except Exception:
                     pass
-        if changed:
-            save_state(state)
         bvals = [hist[d] for d in prev_dates if isinstance(hist.get(d), (int, float))]
         B = max(bvals) if bvals else 0
-        if all_down and B > 0 and dt >= 2 * B and avg_drop >= max(1.0, 0.8 * A):
-            k = "bp|panic|" + today
-            if k not in state["fired"]:
-                state["fired"].append(k)
-                state["bp_last_panic"] = today
-                out.append(("🩸 **【恐慌性买点·曲线超哥】**\n四指数同步中阴：均值 **-%.2f%%**｜跌停 **%d** 家（前10日最高 %d 家，×%.1f）\n"
-                            "A（前10日前三跌幅均值）%.2f%% → 今日 %.2f%%\n"
-                            "> 左侧买点：**小仓试、分批**；没买到的等次日中阳反包 = 确认性买点"
-                            % (avg_drop, dt, B, dt / float(B) if B else 0, A, avg_drop), k, "bp|panic"))
+        m.update({
+            "A": round(A, 2), "B": B, "avg_drop": round(avg_drop, 2),
+            "all_down": bool(all_down),
+            "drop_ratio": round(avg_drop / A, 2) if A else None,
+            "dt_ratio": round(dt / float(B), 2) if (B and dt is not None) else None,
+            "panic": bool(all_down and B > 0 and dt is not None and dt >= 2 * B and avg_drop >= max(1.0, 0.8 * A)),
+        })
+    state.setdefault("bp_metrics", {})[today] = m
+    # 只留最近 20 天
+    if len(state["bp_metrics"]) > 20:
+        for k in sorted(state["bp_metrics"])[:-20]:
+            state["bp_metrics"].pop(k, None)
+    return m
+
+
+def _buy_points(state):
+    """曲线超哥两个买点（2026-12-30 视频）→ 盘中播报
+    ① 恐慌性买点：四指数同步中阴 + 跌停家数 ≥ 前 10 日最高 ×2（B 成倍）+ 当日跌幅 ≥ A 的 0.8 倍
+    ② 确认性买点（14:30 后判）：
+         (a) 昨日恐慌 → 今日中阳反包昨阴
+         (b) 连阴（小阴小阳、≥2 根阴线）→ 今日中阳过掉前 2-3 根阴线实体
+    """
+    out = []
+    today = datetime.datetime.now(BJ).date().isoformat()
+    m = _bp_metrics(state)
+    if m.get("panic"):
+        k = "bp|panic|" + today
+        if k not in state["fired"]:
+            state["fired"].append(k)
+            state["bp_last_panic"] = today
+            out.append(("🩸 **【恐慌性买点·曲线超哥】**\n四指数同步中阴：均值 **-%.2f%%**｜跌停 **%d** 家（前10日最高 %d 家，×%.1f）\n"
+                        "A（前10日前三跌幅均值）%.2f%% → 今日 %.2f%%\n"
+                        "> 左侧买点：**小仓试、分批**；没买到的等次日中阳反包 = 确认性买点"
+                        % (m['avg_drop'], m['dt'] or 0, m['B'] or 0, m['dt_ratio'] or 0,
+                           m['A'] or 0, m['avg_drop'] or 0), k, "bp|panic"))
     hm = datetime.datetime.now(BJ).strftime("%H:%M")
     if hm >= "14:30":
         try:
@@ -3007,6 +3034,29 @@ def _buy_points(state):
         except Exception:
             pass
     return out
+
+
+def bp_status_line(state=None):
+    """把当天两个买点的计算数据组成一行（每天 14:50 推送显示）"""
+    try:
+        st = state if state is not None else load_state()
+    except Exception:
+        return ""
+    today = datetime.datetime.now(BJ).date().isoformat()
+    m = (st.get("bp_metrics") or {}).get(today)
+    if not m:
+        return ""
+    p = "✅已到" if m.get("panic") else "未到"
+    c = "✅已到" if ("bp|confirm|" + today) in (st.get("fired") or []) else "未到"
+    parts = ["**🧪 买点监测**"]
+    seg = "恐慌性 **%s**（A %.2f%% / 今日均跌 %.2f%%；跌停 %s 家 / 前10日最高 %s 家" % (
+        p, m.get("A") or 0, m.get("avg_drop") or 0, m.get("dt"), m.get("B"))
+    if m.get("dt_ratio") is not None:
+        seg += " = %.1f×" % m["dt_ratio"]
+    seg += "；四指数同步中阴：%s）" % ("是" if m.get("all_down") else "否")
+    parts.append(seg)
+    parts.append("确认性 **%s**" % c)
+    return " ｜ ".join(parts)
 
 
 def build_monitor():
