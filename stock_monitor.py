@@ -2900,6 +2900,115 @@ def build_fast():
     return "\n\n".join(alerts) if alerts else None
 
 
+def _market_a_base():
+    """A：近 10 个交易日，四大指数『平均跌幅』最大的前 3 天，取平均（正数 = 跌幅%）"""
+    today = datetime.datetime.now(BJ).date().isoformat()
+    idx = ("sh000001", "sz399001", "sz399006", "sh000688")
+    series = {}
+    for c in idx:
+        try:
+            ks = kline(c, 25)
+        except Exception:
+            return 0.0
+        d = {}
+        for i in range(1, len(ks)):
+            if ks[i][0] < today and ks[i - 1][5] > 0:
+                d[ks[i][0]] = (ks[i][2] / ks[i - 1][2] - 1) * 100
+        series[c] = d
+    days = sorted(set().union(*[set(v) for v in series.values()]))[-10:]
+    avgs = []
+    for day in days:
+        vals = [series[c].get(day) for c in idx]
+        if all(v is not None for v in vals):
+            avgs.append(sum(vals) / 4.0)
+    worst = sorted(avgs)[:3]
+    return (-sum(worst) / len(worst)) if worst else 0.0
+
+
+def _limit_down_count(date8):
+    u = ("https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+         "&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund%3Aasc&date=" + date8)
+    d = json.loads(http_get(u))
+    return (d.get("data") or {}).get("tc")
+
+
+def _buy_points(state):
+    """曲线超哥两个买点（2026-12-30 视频）→ 盘中播报
+    ① 恐慌性买点：四指数同步中阴 + 跌停家数 ≥ 前 10 日最高 ×2（B 成倍）+ 当日跌幅 ≥ A 的 0.8 倍
+    ② 确认性买点（14:30 后判）：
+         (a) 昨日恐慌 → 今日中阳反包昨阴
+         (b) 连阴（小阴小阳、≥2 根阴线）→ 今日中阳过掉前 2-3 根阴线实体
+    """
+    out = []
+    today = datetime.datetime.now(BJ).date().isoformat()
+    try:
+        bd = breadth()
+    except Exception:
+        bd = {}
+    dt = bd.get("dt")
+    rs = {}
+    try:
+        rs = realtime(["sh000001", "sz399001", "sz399006", "sh000688"])
+    except Exception:
+        pass
+    if len(rs) == 4 and dt is not None:
+        chgs = [v.get("chg") or 0.0 for v in rs.values()]
+        avg_drop = -sum(chgs) / 4.0
+        all_down = all(c <= -0.5 for c in chgs)
+        A = _market_a_base()
+        try:
+            ks = kline("sh000001", 20)
+        except Exception:
+            ks = []
+        prev_dates = [b[0] for b in ks if b[0] < today][-10:]
+        hist = state.setdefault("dt_hist", {})
+        changed = False
+        for day in prev_dates:
+            if day not in hist:
+                try:
+                    hist[day] = _limit_down_count(day.replace("-", ""))
+                    changed = True
+                except Exception:
+                    pass
+        if changed:
+            save_state(state)
+        bvals = [hist[d] for d in prev_dates if isinstance(hist.get(d), (int, float))]
+        B = max(bvals) if bvals else 0
+        if all_down and B > 0 and dt >= 2 * B and avg_drop >= max(1.0, 0.8 * A):
+            k = "bp|panic|" + today
+            if k not in state["fired"]:
+                state["fired"].append(k)
+                state["bp_last_panic"] = today
+                out.append(("🩸 **【恐慌性买点·曲线超哥】**\n四指数同步中阴：均值 **-%.2f%%**｜跌停 **%d** 家（前10日最高 %d 家，×%.1f）\n"
+                            "A（前10日前三跌幅均值）%.2f%% → 今日 %.2f%%\n"
+                            "> 左侧买点：**小仓试、分批**；没买到的等次日中阳反包 = 确认性买点"
+                            % (avg_drop, dt, B, dt / float(B) if B else 0, A, avg_drop), k, "bp|panic"))
+    hm = datetime.datetime.now(BJ).strftime("%H:%M")
+    if hm >= "14:30":
+        try:
+            ks = kline("sh000001", 12)
+            if len(ks) >= 5 and ks[-1][0] == today:
+                bar, prev = ks[-1], ks[-2]
+                chg = (bar[2] / prev[2] - 1) * 100
+                case1 = bool(state.get("bp_last_panic") == prev[0] and chg >= 1.0 and bar[2] > prev[1])
+                p3 = ks[-4:-1]
+                p3chg = [(ks[i][2] / ks[i - 1][2] - 1) * 100 for i in range(len(ks) - 4, len(ks) - 1)]
+                small = all(abs(x) <= 1.2 for x in p3chg)
+                downs = sum(1 for x in p3chg if x < 0) >= 2
+                top = max(max(b[1], b[2]) for b in p3) if p3 else 0
+                case2 = bool(small and downs and chg >= 1.0 and bar[2] > top)
+                if case1 or case2:
+                    k = "bp|confirm|" + today
+                    if k not in state["fired"]:
+                        state["fired"].append(k)
+                        why = "昨日恐慌性买点后，今日中阳反包昨阴" if case1 else "连阴后中阳线过掉前 2–3 根阴线"
+                        out.append(("✅ **【确认性买点·曲线超哥】**\n上证 **%+.2f%%**（%.2f）｜%s\n"
+                                    "> 右侧确认：可按计划进；已按恐慌性买点试过的，这里可加" % (chg, bar[2], why), k, "bp|confirm"))
+        except Exception:
+            pass
+    return out
+
+
 def build_monitor():
     """盘中监控（2026-12-29 用户意见大瘦身）
     只保留：策略池个股「关键位触发 + B 类信号」+ 曲线超哥恐慌性买点。
@@ -2909,33 +3018,7 @@ def build_monitor():
     rt = realtime([i["code"] for i in POOL])
     alerts = []
     _MODE = market_mode()
-    # 恐慌性买点（曲线超哥 2026-12-25：四指数同步中阴 + 跌停/跌超7%家数成倍增加 → 左侧试仓）
-    try:
-        _bd = breadth()
-        _hist = state.setdefault("breadth_hist", {})
-        _today = datetime.datetime.now(BJ).date().isoformat()
-        _dt, _dn7 = _bd.get("dt"), _bd.get("dn7")
-        if _dt is not None and _dn7 is not None:
-            _prev = [v for d, v in sorted(_hist.items()) if d < _today][-3:]
-            _avg_dt = (sum(x.get("dt", 0) for x in _prev) / float(len(_prev))) if _prev else None
-            _avg_dn7 = (sum(x.get("dn7", 0) for x in _prev) / float(len(_prev))) if _prev else None
-            _four = realtime(["sh000001", "sz399001", "sz399006", "sh000688"])
-            _all_down = len(_four) == 4 and all((v.get("chg") or 0) <= -1.0 for v in _four.values())
-            _grow_dt = bool(_avg_dt is not None and _dt >= max(_avg_dt * 2, _avg_dt + 5))
-            _grow_dn7 = bool(_avg_dn7 is not None and _dn7 >= max(_avg_dn7 * 2, _avg_dn7 + 10))
-            if _all_down and _grow_dt and _grow_dn7 and "panic|buy" not in state["fired"]:
-                state["fired"].append("panic|buy")
-                alerts.append(("🩸 **【恐慌性买点·曲线超哥条件】**\n四指数同步中阴；**跌停 %d 家**（前3日均 %.0f 家，×%.1f）｜**跌超7%% %d 家**（前3日均 %.0f 家，×%.1f）\n"
-                    "> 按 8.5：恐慌盘成倍增加 → 左侧信号，**小仓试**（还没确认）；收盘放量才算，别一次打满"
-                    % (_dt, _avg_dt or 0, (_dt / _avg_dt) if _avg_dt else 0, _dn7, _avg_dn7 or 0, (_dn7 / _avg_dn7) if _avg_dn7 else 0),
-                    "panic|buy", "panic"))
-            _hist[_today] = {"dt": _dt, "dn7": _dn7}
-            if len(_hist) > 10:
-                for _k in sorted(_hist)[:-10]:
-                    _hist.pop(_k, None)
-            save_state(state)
-    except Exception:
-        pass
+    alerts.extend(_buy_points(state))
     for item in POOL:
         code, name = item["code"], item["name"]
         r = rt.get(code)
