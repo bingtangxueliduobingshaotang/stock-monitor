@@ -2043,7 +2043,9 @@ def _tail_decisions():
 
 def build_intraday(tag):
     rt = realtime([i["code"] for i in POOL])
-    lines = ["## 策略池中盘对策（%s）" % tag, ""]
+    _nw0 = datetime.datetime.now(BJ)
+    _ttl0 = "策略池尾盘定局" if (_nw0.hour * 60 + _nw0.minute) >= 14 * 60 + 45 else "策略池中盘对策"
+    lines = ["## %s（%s）" % (_ttl0, tag), ""]
     # ===== 14:50 尾盘定局（用户 2026-12-29：尾盘这一班要给唯一结论）=====
     try:
         _nw = datetime.datetime.now(BJ)
