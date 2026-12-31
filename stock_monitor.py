@@ -2046,6 +2046,16 @@ def build_intraday(tag):
     _nw0 = datetime.datetime.now(BJ)
     _ttl0 = "策略池尾盘定局" if (_nw0.hour * 60 + _nw0.minute) >= 14 * 60 + 45 else "策略池中盘对策"
     lines = ["## %s（%s）" % (_ttl0, tag), ""]
+    # ===== 买点监测（每班都显示，盘中触发由 build_monitor 实时推）=====
+    try:
+        _stt = load_state()
+        _bp_metrics(_stt)
+        save_state(_stt)
+        _bl = bp_status_line(_stt)
+        if _bl:
+            lines += [_bl, ""]
+    except Exception:
+        pass
     # ===== 14:50 尾盘定局（用户 2026-12-29：尾盘这一班要给唯一结论）=====
     try:
         _nw = datetime.datetime.now(BJ)
@@ -2053,15 +2063,6 @@ def build_intraday(tag):
             _td = _tail_decisions()
             if _td:
                 lines += _td
-            try:
-                _stt = load_state()
-                _bp_metrics(_stt)
-                save_state(_stt)
-                _bl = bp_status_line(_stt)
-                if _bl:
-                    lines += [_bl, ""]
-            except Exception:
-                pass
     except Exception:
         pass
     # ===== 开盘性质（9:25-10:00 才有意义，2026-11-09 加）=====
