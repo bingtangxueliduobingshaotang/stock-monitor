@@ -242,6 +242,25 @@ def level_status(price, lv):
     return None, False
 
 
+def _today_levels(code, price, item, max_pct=8.0):
+    """只给今天还有意义的档位：现价上方最近 1 个压力、下方最近 1 个支撑（±8% 内）"""
+    ups, dns = [], []
+    if not price:
+        return []
+    for lv in item.get("levels", []):
+        px = level_price(code, lv)
+        if not px:
+            continue
+        dist = (px / price - 1) * 100
+        if lv["type"] == "up" and 0 < dist <= max_pct:
+            ups.append((lv, px, dist))
+        elif lv["type"] == "down" and -max_pct <= dist < 0:
+            dns.append((lv, px, dist))
+    ups.sort(key=lambda x: x[2])
+    dns.sort(key=lambda x: -x[2])
+    return ups[:1] + dns[:1]
+
+
 def position_layers(sg, hits, broke_half, broke_full, level_touch):
     """目标仓位（0-10 层，10=该票满配）。v2：
     基础档 空头=2（持有观察）/ 中性=4 / 多头=6；
@@ -1765,19 +1784,11 @@ def build_morning():
         _t = datetime.datetime.now(BJ).hour * 100 + datetime.datetime.now(BJ).minute
         base = r["price"] if _t < 915 else r["prev"]
         watches = []
-        for lv in item.get("levels", []):
-            p = lv.get("_px") or level_price(code, lv)
-            try:
-                dist = abs(p / base - 1)
-            except Exception:
-                continue
-            fired = (lv["type"] == "down" and base < p) or (lv["type"] == "up" and base >= p)
-            if dist <= 0.035 or (fired and dist <= 0.05):
-                tag = "🔴" if (fired or dist <= 0.015) else "▫️"
-                arrow = "跌破" if lv["type"] == "down" else "上破"
-                watches.append("%s %.3f %s【%s】%s" % (
-                    tag, p, lv["desc"], lv.get("ref", ""),
-                    "（已达，等确认）" if fired else ""))
+        for lv, p, dist in _today_levels(code, base, item):
+            tag = "🔴" if abs(dist) <= 1.5 else "▫️"
+            arrow = "跌破" if lv["type"] == "down" else "上破"
+            watches.append("%s %.3f %s（%s，%+.1f%%，【%s】）" % (
+                tag, p, lv["desc"], arrow, dist, lv.get("ref", "")))
         if watches:
             blk = "- **%s** 昨收 %.3f ｜ 现 %+.2f%%\n" % (name, base, r["chg"]) + \
                   "\n".join("  · " + w for w in watches)
@@ -2099,28 +2110,6 @@ def build_intraday(tag):
                 ""]
     except Exception:
         pass
-    try:
-        _ks = kline("sh000001", 12)
-        _sh = realtime(["sh000001"]).get("sh000001") or {}
-        if len(_ks) >= 6 and _sh:
-            _cl = [b[2] for b in _ks]
-            _ma5 = sum(_cl[-5:]) / 5.0
-            _pos = "上方" if _sh["price"] >= _ma5 else "下方"
-            _gap = (_sh["price"] / _ma5 - 1) * 100
-            lines += ["**📏 上证 5 日线 %.2f**｜现价 %.2f 在其**%s**（%+.2f%%）——跌破 5 日线 = 反弹走弱" % (
-                _ma5, _sh["price"], _pos, _gap), ""]
-    except Exception:
-        pass
-    try:
-        _ratio, _amt, _full, _pg = vol_pace()
-        if _amt:
-            _line = "**📊 量能 %.2f 万亿**（进度 %.0f%%）｜推算全天 **%.2f 万亿**" % (
-                _amt, _pg, _full or 0)
-            if _ratio:
-                _line += "｜同期比 **%+.0f%%**" % ((_ratio - 1) * 100)
-            lines += [_line, ""]
-    except Exception:
-        pass
     layer_rows = []
     for item in POOL:
         code = item["code"]
@@ -2143,31 +2132,24 @@ def build_intraday(tag):
                 trend, sg["m5"], sg["m20"], sg["m60"], r.get("vr") or 0, _vystr, _vpstr))
             if sg["hits"]:
                 for no, desc in sg["hits"]:
-                    t2 = "（空头排列中，只观察不执行）" if (no.startswith("B") and sg["kong"]) else ""
+                    hot = True          # 2026-12-31 用户：今天有触发的票整块标红
+                    t2 = "（空头排列中，只观察，以尾盘确认为准）" if (no.startswith("B") and sg["kong"]) else ""
                     txt = "触发【%s %s】%s" % (no, desc, t2)
                     if t2:
                         body.append("  · %s" % txt)
                     else:
-                        hot = True
                         body.append("  · 🔴 <font color=\"red\">**%s**</font>" % txt)
             else:
                 body.append("  · 今日暂无 B/S 触发")
         broke_half = broke_full = level_touch = False
         if r:
-            _act, _near = [], []
+            _prev = r.get("prev")
             for lv in item.get("levels", []):
                 _px = level_price(code, lv)
                 if not _px:
                     continue
                 lv2 = dict(lv, _px=_px)
                 st, _ = level_status(r["price"], lv2)
-                if not st:
-                    continue
-                ( _act if st in ("跌破", "触及") else _near ).append((lv, _px, st))
-            _ups = [x for x in _act if x[0]["type"] == "up"]
-            _dns = [x for x in _act if x[0]["type"] == "down"]
-            _show = ([max(_ups, key=lambda x: x[1])] if _ups else []) + ([min(_dns, key=lambda x: x[1])] if _dns else []) + _near
-            for lv, _px, st in _show:
                 if st == "跌破":
                     if "全清" in lv.get("desc", ""):
                         broke_full = True
@@ -2175,20 +2157,31 @@ def build_intraday(tag):
                         broke_half = True
                 if st == "触及":
                     level_touch = True
-                txt = "【%s】%.3f %s（%s【%s】）" % (st, _px, lv["desc"], lv.get("note", ""), lv.get("ref", ""))
-                if st in ("跌破", "触及"):
-                    hot = True
-                    body.append("  · 🔴 <font color=\"red\">**%s**</font>" % txt)
-                else:
-                    body.append("  · %s" % txt)
+                if _prev:
+                    if lv["type"] == "up" and _prev < _px <= r["price"]:
+                        hot = True
+                    if lv["type"] == "down" and _prev > _px >= r["price"]:
+                        hot = True
+            for lv, _px, dist in _today_levels(code, r["price"], item):
+                body.append("  · ▫️ %.3f %s（%s，%+.1f%%，【%s】）" % (
+                    _px, lv["desc"], "跌破" if lv["type"] == "down" else "上破", dist, lv.get("ref", "")))
         if sg and not item.get("skip_pos"):
             ly, why = position_layers(sg, sg["hits"], broke_half, broke_full, level_touch)
             if ly is not None:
                 body.append("  · **目标仓位：%d/10 层**（%s）" % (ly, why))
                 layer_rows.append((item["name"], ly))
         nl = line_of(item, rt)
-        lines.append("- 🔴 <font color=\"red\">%s</font>" % nl if hot else "- " + nl)
-        lines.extend(body)
+        if hot:
+            lines.append("- 🔴 <font color=\"red\">%s</font>" % nl)
+            for _b in body:
+                _b2 = _b.replace('<font color="red">', '').replace('</font>', '')
+                if _b2.startswith("  · "):
+                    lines.append("  · <font color=\"red\">%s</font>" % _b2[4:])
+                else:
+                    lines.append(_b2)
+        else:
+            lines.append("- " + nl)
+            lines.extend(body)
         lines.append("")
     cap, tot = CFG.get("cap_per_stock"), CFG.get("total_capital")
     if cap and tot and layer_rows:
