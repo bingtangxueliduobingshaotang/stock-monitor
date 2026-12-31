@@ -1749,8 +1749,7 @@ def build_morning():
     """早盘盯防（9:25）：以昨收为基准，列出今天要盯的价位（近的、已触发的排前面）"""
     rt = realtime([i["code"] for i in POOL])
     today = datetime.datetime.now(BJ).date().isoformat()
-    mk = market_line()
-    lines = ["## 今日盯防（开盘前）%s" % today, ""] + ([mk, ""] if mk else [])
+    lines = ["## 今日盯防（开盘前）%s" % today, ""]
     # 2026-11-30 夜 用户定：早间 9:25 只推「操作 + 他们的观点」，且观点必须是【最新】的
     # 做法：读 system_view.md，但校验日期——不是今天/昨天的，一律不展示（宁可不发，也不发旧的）
     _sv = os.path.join(BASE, "system_view.md")
@@ -1775,7 +1774,7 @@ def build_morning():
         except Exception:
             pass
     # 2026-11-30 用户：隔夜外围不是最新的 → 已删除
-    hot_blocks, normal_blocks = [], []
+    _blocks = []
     for item in POOL:
         code, name = item["code"], item["name"]
         r = rt.get(code)
@@ -1783,21 +1782,19 @@ def build_morning():
             continue
         _t = datetime.datetime.now(BJ).hour * 100 + datetime.datetime.now(BJ).minute
         base = r["price"] if _t < 915 else r["prev"]
-        watches = []
+        watches, _near = [], 99.0
         for lv, p, dist in _today_levels(code, base, item):
-            tag = "🔴" if abs(dist) <= 1.5 else "▫️"
+            _near = min(_near, abs(dist))
             arrow = "跌破" if lv["type"] == "down" else "上破"
-            watches.append("%s %.3f %s（%s，%+.1f%%，【%s】）" % (
-                tag, p, lv["desc"], arrow, dist, lv.get("ref", "")))
+            watches.append("▫️ %.3f %s（%s，%+.1f%%，【%s】）" % (
+                p, lv["desc"], arrow, dist, lv.get("ref", "")))
         if watches:
             blk = "- **%s** 昨收 %.3f ｜ 现 %+.2f%%\n" % (name, base, r["chg"]) + \
                   "\n".join("  · " + w for w in watches)
-            if any("🔴" in w for w in watches):
-                hot_blocks.append(blk)
-            else:
-                normal_blocks.append(blk)
-    if hot_blocks or normal_blocks:
-        lines += hot_blocks + normal_blocks
+            _blocks.append((_near, blk))
+    _blocks.sort(key=lambda x: x[0])
+    if _blocks:
+        lines += [b for _, b in _blocks]
     else:
         lines.append("- 今日无临近价位，静观即可")
     lines.append("")
@@ -2361,6 +2358,12 @@ def build_close():
                             broke_half = True
                     if st == "触及":
                         level_touch = True
+                _prev = r.get("prev")
+                if _prev:
+                    if lv["type"] == "up" and _prev < _px <= r["price"]:
+                        hot = True
+                    if lv["type"] == "down" and _prev > _px >= r["price"]:
+                        hot = True
         if sg and not item.get("skip_pos"):
             ly, why = position_layers(sg, sg["hits"], broke_half, broke_full, level_touch)
             if ly is not None:
@@ -2384,7 +2387,6 @@ def build_close():
         lines.append("")
         lines.append("**建议总仓位：约 %.1f 成**（%s）" % (
             yuan / tot * 10, "、".join("%s %d/10" % (n, l) for n, l in layer_rows)))
-    lines.append("> 盘中触发买/卖信号会自动推送告警")
     return "\n".join(lines)
 
 
@@ -3233,6 +3235,7 @@ if __name__ == "__main__":
                 _sb = sector_simple_block()
                 if _sb:
                     _c += "\n" + "\n".join(_sb)
+                _c += "\n> 盘中触发买/卖信号会自动推送告警"
                 push("【收盘复盘】" + now, _c)
                 save_archive("日复盘", _c)
         elif mode == "monitor":
