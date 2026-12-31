@@ -2906,8 +2906,8 @@ def build_fast():
     return "\n\n".join(alerts) if alerts else None
 
 
-def _market_a_base():
-    """A：近 10 个交易日，四大指数『平均跌幅』最大的前 3 天，取平均（正数 = 跌幅%）"""
+def _market_a_detail():
+    """A 的明细：近 10 个交易日四大指数平均跌幅最大的前 3 天 -> (A%, [(日期, 当日均跌幅%), ...])"""
     today = datetime.datetime.now(BJ).date().isoformat()
     idx = ("sh000001", "sz399001", "sz399006", "sh000688")
     series = {}
@@ -2915,7 +2915,7 @@ def _market_a_base():
         try:
             ks = kline(c, 25)
         except Exception:
-            return 0.0
+            return 0.0, []
         d = {}
         for i in range(1, len(ks)):
             if ks[i][0] < today and ks[i - 1][5] > 0:
@@ -2926,9 +2926,14 @@ def _market_a_base():
     for day in days:
         vals = [series[c].get(day) for c in idx]
         if all(v is not None for v in vals):
-            avgs.append(sum(vals) / 4.0)
-    worst = sorted(avgs)[:3]
-    return (-sum(worst) / len(worst)) if worst else 0.0
+            avgs.append((day, sum(vals) / 4.0))
+    worst = sorted(avgs, key=lambda x: x[1])[:3]
+    A = (-sum(v for _, v in worst) / len(worst)) if worst else 0.0
+    return A, [(d, round(v, 2)) for d, v in worst]
+
+
+def _market_a_base():
+    return _market_a_detail()[0]
 
 
 def _limit_down_count(date8):
@@ -2946,8 +2951,9 @@ def _bp_metrics(state):
     except Exception:
         bd = {}
     dt = bd.get("dt")
-    m = {"date": today, "A": None, "B": None, "dt": dt, "up7": bd.get("up7"), "dn7": bd.get("dn7"),
-         "avg_drop": None, "all_down": None, "drop_ratio": None, "dt_ratio": None, "panic": False}
+    m = {"date": today, "A": None, "A_days": [], "B": None, "B_day": "", "dt": dt,
+         "up7": bd.get("up7"), "dn7": bd.get("dn7"), "avg_drop": None, "all_down": None,
+         "drop_ratio": None, "dt_ratio": None, "panic": False}
     rs = {}
     try:
         rs = realtime(["sh000001", "sz399001", "sz399006", "sh000688"])
@@ -2957,7 +2963,7 @@ def _bp_metrics(state):
         chgs = [v.get("chg") or 0.0 for v in rs.values()]
         avg_drop = -sum(chgs) / 4.0
         all_down = all(c <= -0.5 for c in chgs)
-        A = _market_a_base()
+        A, A_pts = _market_a_detail()
         try:
             ks = kline("sh000001", 20)
         except Exception:
@@ -2972,8 +2978,10 @@ def _bp_metrics(state):
                     pass
         bvals = [hist[d] for d in prev_dates if isinstance(hist.get(d), (int, float))]
         B = max(bvals) if bvals else 0
+        B_day = max(prev_dates, key=lambda d: hist[d]) if B and prev_dates else ""
         m.update({
-            "A": round(A, 2), "B": B, "avg_drop": round(avg_drop, 2),
+            "A": round(A, 2), "A_days": A_pts, "B": B, "B_day": B_day,
+            "avg_drop": round(avg_drop, 2),
             "all_down": bool(all_down),
             "drop_ratio": round(avg_drop / A, 2) if A else None,
             "dt_ratio": round(dt / float(B), 2) if (B and dt is not None) else None,
@@ -3034,7 +3042,7 @@ def _buy_points(state):
 
 
 def bp_status_line(state=None):
-    """把当天两个买点的计算数据组成一行（每天 14:50 推送显示）"""
+    """每天 14:50 的「买点监测」：算法 + A/B 明细 + 今日数据 + 结论"""
     try:
         st = state if state is not None else load_state()
     except Exception:
@@ -3045,15 +3053,28 @@ def bp_status_line(state=None):
         return ""
     p = "✅已到" if m.get("panic") else "未到"
     c = "✅已到" if ("bp|confirm|" + today) in (st.get("fired") or []) else "未到"
-    parts = ["**🧪 买点监测**"]
-    seg = "恐慌性 **%s**（A %.2f%% / 今日均跌 %.2f%%；跌停 %s 家 / 前10日最高 %s 家" % (
-        p, m.get("A") or 0, m.get("avg_drop") or 0, m.get("dt"), m.get("B"))
-    if m.get("dt_ratio") is not None:
-        seg += " = %.1f×" % m["dt_ratio"]
-    seg += "；四指数同步中阴：%s）" % ("是" if m.get("all_down") else "否")
-    parts.append(seg)
-    parts.append("确认性 **%s**" % c)
-    return " ｜ ".join(parts)
+    a_days = m.get("A_days") or []
+    a_txt = "、".join("%s %.1f%%" % (str(d)[5:], pct) for d, pct in a_days) if a_days else "—"
+    a_txt = a_txt.replace("、", " / ")
+    dt_txt = ""
+    if m.get("dt") is not None:
+        dt_txt = "跌停 **%s** 家" % m["dt"]
+        if m.get("B"):
+            dt_txt += " / 前10日最高 **%s** 家" % m["B"]
+            if m.get("dt_ratio") is not None:
+                dt_txt += "（%.1f×）" % m["dt_ratio"]
+    B_txt = "B = **%s** 家" % (m.get("B") if m.get("B") is not None else "?")
+    if m.get("B_day"):
+        B_txt += "（%s）" % str(m["B_day"])[5:]
+    return "\n".join([
+        "**🧪 买点监测（超哥两个买点）**",
+        "算法：A=近10日四大指数**日均跌幅**最大3天的均值；B=近10日**跌停家数最多**那天；"
+        "恐慌性=四指数同步中阴 + 跌停≥2×B + 今日均跌≥max(1%,0.8×A)；"
+        "确认性=恐慌次日中阳反包 或 连阴后中阳过前2–3根阴线",
+        "- 今日：四指数均跌 **%+.2f%%**｜%s｜%s｜A = **%.2f%%**（%s）" % (
+            m.get("avg_drop") or 0, dt_txt, B_txt, m.get("A") or 0, a_txt),
+        "- 结论：恐慌性 **%s** ｜ 确认性 **%s**" % (p, c),
+    ])
 
 
 def build_monitor():
