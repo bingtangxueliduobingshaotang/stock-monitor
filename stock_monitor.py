@@ -2112,6 +2112,8 @@ def build_intraday(tag):
         pass
     layer_rows = []
     for item in POOL:
+        if item.get("long_term"):
+            continue
         code = item["code"]
         r = rt.get(code)
         sg = None
@@ -2281,6 +2283,8 @@ def build_close():
         _pv = {}
     layer_rows = []
     for item in POOL:
+        if item.get("long_term"):
+            continue
         code = item["code"]
         name = item["name"]
         r = rt.get(code)
@@ -3139,6 +3143,8 @@ def build_monitor():
     alerts.extend(_buy_points(state))
     alerts.extend(_reminder_120min(state))
     for item in POOL:
+        if item.get("long_term") or item.get("skip_alert"):
+            continue
         code, name = item["code"], item["name"]
         r = rt.get(code)
         if not r:
