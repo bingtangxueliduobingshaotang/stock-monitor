@@ -2996,6 +2996,55 @@ def _bp_metrics(state):
     return m
 
 
+def kline_min(code, scale=120, n=300):
+    """新浪分钟K线（120分钟等）—— 用于一次性的级别提醒"""
+    u = ("https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+         "?symbol=%s&scale=%d&ma=no&datalen=%d" % (code, scale, n))
+    raw = http_get(u)
+    arr = json.loads(raw) or []
+    out = []
+    for x in arr:
+        out.append((x.get("day", ""), float(x["open"]), float(x["close"]),
+                    float(x["high"]), float(x["low"]), float(x.get("volume") or 0)))
+    return out
+
+
+def _ema_list(vals, n):
+    k = 2.0 / (n + 1)
+    out = [vals[0]]
+    for v in vals[1:]:
+        out.append(out[-1] * (1 - k) + v * k)
+    return out
+
+
+def _reminder_120min(state):
+    """一次性提醒：创新药 520700 120分钟调整末端（金叉且不破1.518）
+    触发一次后写入 state.once_done，之后不再重复（用户 2027-01-01 要求）。
+    """
+    out = []
+    key = "rem|520700|120min_end"
+    if key in (state.get("once_done") or []):
+        return out
+    try:
+        bars = kline_min("sh520700", 120, 300)
+        if len(bars) < 40:
+            return out
+        closes = [b[2] for b in bars]
+        e12, e26 = _ema_list(closes, 12), _ema_list(closes, 26)
+        dif = [a - b for a, b in zip(e12, e26)]
+        dea = _ema_list(dif, 9)
+        cross = dif[-1] > dea[-1] and dif[-2] <= dea[-2]
+        px = closes[-1]
+        if cross and px >= 1.518:
+            state.setdefault("once_done", []).append(key)
+            out.append(("⏰ **120分钟调整末端提醒（创新药 520700）**\nDIF **%.4f** 上穿 DEA **%.4f**（120分钟金叉），现价 **%.3f** ≥ 1.518（前低未破）\n"
+                        "> 一次性提醒：发过这次后自动移除，不再重复。" % (dif[-1], dea[-1], px),
+                        key, "rem|chao120"))
+    except Exception:
+        pass
+    return out
+
+
 def _buy_points(state):
     """曲线超哥两个买点（2026-12-30 视频）→ 盘中播报
     ① 恐慌性买点：四指数同步中阴 + 跌停家数 ≥ 前 10 日最高 ×2（B 成倍）+ 当日跌幅 ≥ A 的 0.8 倍
@@ -3088,6 +3137,7 @@ def build_monitor():
     alerts = []
     _MODE = market_mode()
     alerts.extend(_buy_points(state))
+    alerts.extend(_reminder_120min(state))
     for item in POOL:
         code, name = item["code"], item["name"]
         r = rt.get(code)
