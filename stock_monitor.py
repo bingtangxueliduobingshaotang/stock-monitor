@@ -1770,6 +1770,92 @@ def limit_stats_line(state=None):
         return ""
 
 
+def _indices_state_block():
+    """主流指数：近3日创新高/新低状态（超哥：连续3日不创新高/不创新低 → 单边转震荡）"""
+    idx = [("上证", "sh000001"), ("深成", "sz399001"), ("创业板", "sz399006"), ("科创50", "sh000688")]
+    try:
+        rs = realtime([c for _, c in idx])
+    except Exception:
+        rs = {}
+    today = datetime.datetime.now(BJ).strftime("%Y-%m-%d")
+    rows = []
+    for nm, code in idx:
+        r = rs.get(code) or {}
+        try:
+            ks = kline(code, 75)
+        except Exception:
+            continue
+        bars = [list(b) for b in ks]
+        if r:
+            if bars and bars[-1][0] == today:
+                bars[-1][2] = r.get("price", bars[-1][2])
+                bars[-1][3] = max(bars[-1][3], r.get("high", 0))
+                bars[-1][4] = min(bars[-1][4], r.get("low", bars[-1][4]))
+            elif bars:
+                bars.append([today, r.get("open") or r.get("price"), r.get("price"), r.get("high"), r.get("low"), 0])
+        if len(bars) < 10:
+            continue
+        take = min(len(bars) - 3, 60)
+        base = bars[-3 - take:-3]
+        hi = max(b[3] for b in base)
+        lo = min(b[4] for b in base)
+        last3 = bars[-3:]
+        newhi = any(b[3] > hi for b in last3)
+        newlo = any(b[4] < lo for b in last3)
+        px = r.get("price") or bars[-1][2]
+        chg = r.get("chg") or 0
+        if not newhi and not newlo:
+            st = "连续3日不创新高/不创新低（震荡）"
+        elif not newhi:
+            st = "连续3日不创新高"
+        elif not newlo:
+            st = "连续3日不创新低"
+        elif newhi and newlo:
+            st = "近3日既创新高又创新低（宽幅震荡）"
+        elif newhi:
+            st = "近3日仍创新高（单边上行）"
+        else:
+            st = "近3日仍创新低（单边下行）"
+        rows.append("- %s **%.2f（%+.2f%%）**｜近60日高 %.1f（%+.1f%%）/ 低 %.1f（%+.1f%%）｜**%s**" % (
+            nm, px, chg, hi, (px / hi - 1) * 100, lo, (px / lo - 1) * 100, st))
+    if not rows:
+        return []
+    return ["**📈 主流指数新高/新低（近3日）**"] + rows + [
+        "  > 连续3日不创新高/不创新低 → 单边结束、转震荡；仍在创新高（低）→ 单边延续（超哥）", ""]
+
+
+def _index_panic_alert(state):
+    """上证跌超3% 或 深证跌超5% → 播报（并标出是否放量>10%），每天一次"""
+    out = []
+    today = datetime.datetime.now(BJ).strftime("%Y-%m-%d")
+    key = "idxpanic|" + today
+    if key in state.get("fired", []):
+        return out
+    try:
+        rs = realtime(["sh000001", "sz399001"])
+        sh, sz = rs.get("sh000001") or {}, rs.get("sz399001") or {}
+        c1 = float(sh.get("chg") or 0)
+        c2 = float(sz.get("chg") or 0)
+        if c1 <= -3.0 and c2 <= -5.0:
+            v1 = vs_yesterday("sh000001", sh)
+            v2 = vs_yesterday("sz399001", sz)
+            vt = []
+            if v1 is not None:
+                vt.append("上证较昨同期 %+.1f%%" % v1)
+            if v2 is not None:
+                vt.append("深成较昨同期 %+.1f%%" % v2)
+            msg = "🚨 **恐慌下跌播报（左侧抄底条件）**\n上证 **%+.2f%%**，深成 **%+.2f%%**（触发：上证跌超3%% 且 深证跌超5%%）" % (c1, c2)
+            if vt:
+                msg += "\n量能：" + " ｜ ".join(vt)
+            if (v1 is not None and v1 >= 10) or (v2 is not None and v2 >= 10):
+                msg += "\n> ⚠️ **已恐慌 + 放量超过 10%**"
+            state["fired"].append(key)
+            out.append((msg, key, "panic_idx"))
+    except Exception:
+        pass
+    return out
+
+
 def line_of(item, rt):
     code, name = item["code"], item["name"]
     r = rt.get(code)
@@ -2147,6 +2233,9 @@ def build_intraday(tag):
         save_state(_stt)
         if _lm:
             lines += [_lm, ""]
+        _ib = _indices_state_block()
+        if _ib:
+            lines += _ib
         _bl = bp_status_line(_stt)
         if _bl:
             lines += [_bl, ""]
@@ -3238,6 +3327,7 @@ def build_monitor():
     _MODE = market_mode()
     alerts.extend(_buy_points(state))
     alerts.extend(_reminder_120min(state))
+    alerts.extend(_index_panic_alert(state))
     for item in POOL:
         if item.get("long_term") or item.get("skip_alert"):
             continue
