@@ -1443,14 +1443,50 @@ def sector_block(min_pct=2.5):
     return ["", "### 板块异动（%+.1f%% 以上）" % min_pct, ""] + ["- " + r for r in rows] + \
            ["- > 龙头＝涨幅≥5% 里成交额最大的那只（不是涨幅第一）"]
 
+def _all_sector_pcts():
+    try:
+        u = ("https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=200&po=1&np=1&fltt=2&invt=2"
+             "&fid=f3&fs=m:90+t:2&fields=f3,f14")
+        d = json.loads(http_get(u))
+        items = (d.get("data") or {}).get("diff") or []
+        return {str(x.get("f14")): _num(x.get("f3")) for x in items if x.get("f14")}
+    except Exception:
+        return {}
+
+
 def sector_simple_block(top=5, min_pct=2.0):
-    """今日领涨板块：只列板块 + 龙头（2026-12-29 用户：别写一堆逻辑/跟风）"""
+    """今日领涨板块：板块 + 龙头 + 连涨天数（2027-01-02 用户要求标涨了几天）"""
     rows = sector_raw(min_pct, top)
     if not rows:
         return []
-    out = ["", "### 今日领涨板块（板块 + 龙头）", ""]
+    today = datetime.datetime.now(BJ).strftime("%Y-%m-%d")
+    try:
+        st = load_state()
+        hist = st.setdefault("sector_hist", {})
+        pcts = _all_sector_pcts()
+        if pcts:
+            hist[today] = pcts
+            for d in sorted(hist.keys())[:-30]:
+                hist.pop(d, None)
+            save_state(st)
+    except Exception:
+        hist = {}
+    out = ["", "### 今日领涨板块（板块 + 龙头 + 连涨天数）", ""]
     for nm, pct, lead, lc, lp, la, tags in rows[:top]:
-        out.append("- **%s %+.2f%%** ｜ 龙头 **%s** %+.2f%%" % (nm, pct, lead, lp))
+        streak = None
+        try:
+            dates = sorted([d for d in (hist or {}).keys() if d <= today], reverse=True)
+            n = 0
+            for d in dates:
+                v = (hist.get(d) or {}).get(nm)
+                if v is None or v <= 0:
+                    break
+                n += 1
+            streak = n
+        except Exception:
+            streak = None
+        tag = (" ｜ 连涨 **%d** 天" % streak) if streak and streak >= 1 else ""
+        out.append("- **%s %+.2f%%** ｜ 龙头 **%s** %+.2f%%%s" % (nm, pct, lead, lp, tag))
     return out
 
 
