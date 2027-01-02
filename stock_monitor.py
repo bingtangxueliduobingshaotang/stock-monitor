@@ -1683,6 +1683,93 @@ def save_state(s):
 
 
 # ---------------- 报告生成 ----------------
+def amp5(code):
+    """最近 5 个完整交易日的平均日振幅（超哥高抛低吸口径：每日 (高-低)/昨收，取前5日均值）
+    不含今天（盘中未完成）；用于和 6.6 高抛低吸卡对应。"""
+    try:
+        ks = kline(code, 14)
+        today = datetime.datetime.now(BJ).strftime("%Y-%m-%d")
+        vals = []
+        for i in range(1, len(ks)):
+            if ks[i][0] < today:
+                pc = ks[i - 1][2]
+                if pc > 0:
+                    vals.append((ks[i][3] - ks[i][4]) / pc * 100)
+        if len(vals) < 5:
+            return None
+        return sum(vals[-5:]) / 5.0
+    except Exception:
+        return None
+
+
+def vol_price_tag(code, r):
+    """放量上涨 / 缩量下跌 标记（今日涨跌方向 + 量较昨日同期）"""
+    try:
+        vy = vs_yesterday(code, r)
+        chg = r.get("chg") or 0
+        if vy is None:
+            return ""
+        if chg > 0 and vy > 0:
+            return "**放量上涨**"
+        if chg < 0 and vy < 0:
+            return "**缩量下跌**"
+    except Exception:
+        pass
+    return ""
+
+
+def _pool_count(kind, date8):
+    if kind == "zt":
+        u = ("https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+             "&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt%3Aasc&date=" + date8)
+    else:
+        u = ("https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989"
+             "&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund%3Aasc&date=" + date8)
+    d = json.loads(http_get(u))
+    return (d.get("data") or {}).get("tc")
+
+
+def limit_stats_line(state=None):
+    """涨停/跌停家数 + 与上一交易日对比（10:30 / 14:00 / 14:50 头部）"""
+    try:
+        st = state if state is not None else load_state()
+        bd = breadth()
+        zt, dt = bd.get("zt"), bd.get("dt")
+        today = datetime.datetime.now(BJ).strftime("%Y-%m-%d")
+        prev = None
+        try:
+            ks = kline("sh000001", 12)
+            prevs = [b[0] for b in ks if b[0] < today]
+            prev = prevs[-1] if prevs else None
+        except Exception:
+            pass
+        hist = st.setdefault("limit_hist", {})
+        if prev and prev not in hist:
+            d8 = prev.replace("-", "")
+            try:
+                hist[prev] = {"zt": _pool_count("zt", d8), "dt": _pool_count("dt", d8)}
+            except Exception:
+                hist[prev] = {}
+        cur = {"zt": zt, "dt": dt}
+        if today:
+            hist[today] = cur
+        p = hist.get(prev) or {}
+        def _seg(lbl, v, pv):
+            if v is None:
+                return "%s **—**" % lbl
+            s = "%s **%s** 家" % (lbl, v)
+            if pv is not None:
+                try:
+                    d = int(v) - int(pv)
+                    s += "（上日 %s，**%+d**）" % (pv, d)
+                except Exception:
+                    s += "（上日 %s）" % pv
+            return s
+        return "**📊 涨跌停**：" + _seg("涨停", zt, p.get("zt")) + " ｜ " + _seg("跌停", dt, p.get("dt"))
+    except Exception:
+        return ""
+
+
 def line_of(item, rt):
     code, name = item["code"], item["name"]
     r = rt.get(code)
@@ -1690,6 +1777,12 @@ def line_of(item, rt):
         return "%s %s 行情获取失败" % (code, name)
     cost, sh = item.get("cost"), item.get("shares")
     parts = ["**%s %s** %.3f (%+.2f%%)" % (name, code, r["price"], r["chg"])]
+    _amp = amp5(code)
+    if _amp is not None:
+        parts.append("5日振幅 %.1f%%" % _amp)
+    _vt = vol_price_tag(code, r)
+    if _vt:
+        parts.append(_vt)
     if cost:
         pnl = (r["price"] / cost - 1) * 100
         parts.append("成本%.3f 浮盈亏%+.1f%%" % (cost, pnl))
@@ -2050,7 +2143,10 @@ def build_intraday(tag):
     try:
         _stt = load_state()
         _bp_metrics(_stt)
+        _lm = limit_stats_line(_stt)
         save_state(_stt)
+        if _lm:
+            lines += [_lm, ""]
         _bl = bp_status_line(_stt)
         if _bl:
             lines += [_bl, ""]
